@@ -1,6 +1,7 @@
 #!/bin/sh
 # 启动（nohup 后台，日志 logs/guard.log，pid data/guard.pid）
 cd "$(dirname "$0")"
+[ -d /root/node/bin ] && export PATH="/root/node/bin:$PATH"
 mkdir -p data logs
 if [ -f data/guard.pid ] && kill -0 "$(cat data/guard.pid)" 2>/dev/null; then
   echo "already running pid=$(cat data/guard.pid)"
