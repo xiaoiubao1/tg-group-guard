@@ -237,13 +237,21 @@ async function main() {
     from: { id: 111, first_name: '群主' }, text: '.R', reply_to_message: adMsg3 } });
   ok('管理员举报直接禁言', last('restrictChatMember').params.user_id === 1003);
 
-  // 13. 管理员日志与用户信息（含入群 IP，私发）
-  await bot.handleUpdate({ message: { message_id: 600, chat, from: { id: 111, first_name: '群主' }, text: '/logs 20' } });
+  // 13. 管理员日志与用户信息（含入群 IP，只能私聊查）
+  await bot.handleUpdate({ message: { message_id: 599, chat, from: { id: 111, first_name: '群主' }, text: '/logs' } });
+  ok('群里查日志被拦并删指令', /只能管理员私聊/.test(last('sendMessage').params.text)
+    && calls.some(c => c.method === 'deleteMessage' && c.params.message_id === 599));
+  const dmAdmin = text => bot.handleUpdate({ message: { message_id: 600,
+    chat: { id: 111, type: 'private' }, from: { id: 111, first_name: '群主' }, text } });
+  await dmAdmin('/logs 20');
   const logDm = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
   ok('日志私发管理员且含IP', !!logDm && /日志/.test(logDm.params.text) && logDm.params.text.includes('1.2.3.4'));
-  await bot.handleUpdate({ message: { message_id: 601, chat, from: { id: 111, first_name: '群主' },
-    text: '/userinfo', reply_to_message: { message_id: 602, chat, from: newbie, text: 'hi' } } });
+  await dmAdmin('/userinfo 222');
   const infoDm = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
+  bot.chat(-1001).users['222'].username = 'newbie_test';
+  await dmAdmin('/userinfo @newbie_test');
+  const infoDm2 = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
+  ok('按用户名也能查', infoDm2.params.text.includes('1.2.3.4'));
   ok('用户信息含IP归属地与设备', infoDm.params.text.includes('1.2.3.4')
     && infoDm.params.text.includes('长沙') && infoDm.params.text.includes('电信')
     && infoDm.params.text.includes('Asia/Shanghai'));
@@ -274,7 +282,7 @@ async function main() {
   ok('普通人私聊只看到说明', /完成网站验证/.test(last('sendMessage').params.text)
     && !/设置面板/.test(last('sendMessage').params.text));
   await dm2({ id: 6001, first_name: '路人' }, '/logs');
-  ok('普通人私聊查不了日志', /只有管理员能用/.test(last('sendMessage').params.text));
+  ok('普通人私聊查不了日志', /只有管理员/.test(last('sendMessage').params.text));
   await dm2({ id: 111, first_name: '主人' }, '/logs');
   ok('管理员私聊能查全部日志', /全部群最近/.test(last('sendMessage').params.text));
   const addedBy = from => bot.handleUpdate({ my_chat_member: {

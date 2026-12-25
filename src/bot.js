@@ -451,7 +451,7 @@ class GuardBot {
       `验证超时：${cfg.timeoutSec} 秒`,
       '',
       `统计：入群 ${c.stats.joined} · 通过 ${c.stats.passed} · 未通过 ${c.stats.failed} · 删广告链接 ${c.stats.linkDeleted} · 举报禁言 ${c.stats.reportedMuted}`,
-      '管理员查日志：<code>/logs</code>，查用户（含入群IP）：回复对方消息 <code>/userinfo</code>',
+      '查日志/用户（含入群IP）：管理员私聊机器人发 <code>/logs</code> 或 <code>/userinfo 用户ID</code>，群里不能查',
       '',
       '改欢迎语：<code>/setwelcome 欢迎 {name} 加入 {group}！</code>',
     ].join('\n');
@@ -753,6 +753,62 @@ class GuardBot {
         }
       }
       const isOwner = this.ownerId && Number(msg.from.id) === Number(this.ownerId);
+      if (cmd === 'userinfo') {
+        // 支持用户 ID 或用户名（@xxx / xxx）
+        let targetId = /^\d+$/.test(args.trim()) ? args.trim() : null;
+        if (!targetId && args.trim()) {
+          const uname = args.trim().replace(/^@/, '').toLowerCase();
+          for (const c of Object.values(this.state.chats)) {
+            if (c.members && c.members[uname]) { targetId = String(c.members[uname]); break; }
+            const hit = Object.entries(c.users || {})
+              .find(([, r]) => (r.username || '').toLowerCase() === uname);
+            if (hit) { targetId = hit[0]; break; }
+          }
+        }
+        if (!targetId) {
+          await this.tryApi('sendMessage', { chat_id: chat.id,
+            text: '用法：/userinfo 用户ID 或 /userinfo @用户名（用户名需是 bot 见过的人：入过群或在群里说过话）' });
+          return;
+        }
+        let sent = false;
+        for (const [cid, c] of Object.entries(this.state.chats)) {
+          if (!c.users[targetId]) continue;
+          if (!isOwner && !(await this.isAdmin(Number(cid), msg.from.id))) continue;
+          await this.handleUserInfo({
+            from: msg.from,
+            chat: { id: Number(cid), title: c.title, type: 'supergroup' },
+            reply_to_message: { from: { id: Number(targetId) } },
+          }, '');
+          sent = true;
+        }
+        if (!sent) {
+          await this.tryApi('sendMessage', { chat_id: chat.id,
+            text: '没找到这个用户，或你不是他所在群的管理员。只有管理员能在私聊里查询。' });
+        }
+        return;
+      }
+      if (cmd === 'logs' && !isOwner) {
+        // 群管理员私聊查自己群的日志
+        const myChats = [];
+        for (const [cid, c] of Object.entries(this.state.chats)) {
+          if (await this.isAdmin(Number(cid), msg.from.id)) myChats.push([cid, c]);
+        }
+        if (!myChats.length) {
+          await this.tryApi('sendMessage', { chat_id: chat.id, text: '只有管理员能在私聊里查日志。' });
+          return;
+        }
+        const n = Math.min(50, Math.max(1, parseInt(args, 10) || 20));
+        const ids = new Set(myChats.map(([cid]) => Number(cid)));
+        const evs = (this.state.events || []).filter(e => ids.has(e.chatId)).slice(-n).reverse();
+        const lines = evs.length ? evs.map(e => {
+          const title = (this.state.chats[String(e.chatId)] || {}).title || e.chatId;
+          const ip = e.ip ? ` IP:${e.ip}${e.country ? `(${e.country})` : ''}` : '';
+          return `${this.fmtTime(e.t)} [${esc(title)}] ${esc(e.userName)}：${esc(e.detail)}${ip}`;
+        }) : ['暂无日志。'];
+        await this.tryApi('sendMessage', { chat_id: chat.id, parse_mode: 'HTML',
+          text: `<b>你管理的群最近 ${lines.length} 条日志</b>\n` + lines.join('\n') });
+        return;
+      }
       if (cmd === 'logs' && isOwner) {
         const n = Math.min(50, Math.max(1, parseInt(args, 10) || 20));
         const evs = (this.state.events || []).slice(-n).reverse();
@@ -781,7 +837,7 @@ class GuardBot {
             '🛡 <b>管理员模式</b>',
             '',
             '· 群里发 <code>/guard</code> 打开设置面板',
-            '· 群里 <code>/logs</code> 查日志、回复某人 <code>/userinfo</code> 查入群 IP',
+            '· 私聊我 <code>/logs</code> 查日志、<code>/userinfo 用户ID</code> 查入群 IP（群里不能查）',
             '· 私聊我 <code>/logs</code> 查全部群最近日志',
             '· 只有你能把我拉进新群，其他人拉我会自动退出',
             '· 新人入群先禁言，私聊完成 CF 网站验证后放行，10 分钟未通过移出拉黑',
@@ -806,8 +862,14 @@ class GuardBot {
       await this.tryApi('sendMessage', { chat_id: chat.id, text: '只有群管理员可以用这个命令。' });
       return;
     }
-    if (cmd === 'logs') { await this.handleLogs(msg, args); return; }
-    if (cmd === 'userinfo') { await this.handleUserInfo(msg, args); return; }
+    if (cmd === 'logs' || cmd === 'userinfo') {
+      await this.tryApi('deleteMessage', { chat_id: chat.id, message_id: msg.message_id });
+      const w = await this.tryApi('sendMessage', { chat_id: chat.id,
+        text: '🔒 日志和用户信息只能管理员私聊机器人查询：私聊发 /logs 或 /userinfo 用户ID。' });
+      if (w) setTimeout(() => this.tryApi('deleteMessage',
+        { chat_id: chat.id, message_id: w.message_id }), 8000).unref?.();
+      return;
+    }
     if (cmd === 'guard' || cmd === 'settings') {
       await this.tryApi('sendMessage', {
         chat_id: chat.id, parse_mode: 'HTML',
