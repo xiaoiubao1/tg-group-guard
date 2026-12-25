@@ -1,0 +1,12 @@
+{
+  "name": "tg-group-guard",
+  "version": "1.0.0",
+  "description": "Telegram 群聊入群管理机器人：入群验证、入群申请验证、欢迎语、防广告链接",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node test/virtual.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}
