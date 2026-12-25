@@ -16,13 +16,15 @@ const DEFAULT_CONFIG = {
   timeoutSec: 600,         // 验证超时秒数（默认10分钟，未通过移出并拉黑）
   report: true,            // .R 举报广告投票
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
-  reportMuteHours: 24,     // 举报成立禁言小时数
+  reportMuteHours: 24,     // 举报成立禁言小时数，0=永久禁言（面板可切）
   evasionLimit: 3,         // 验证中/禁言中退群逃避达到几次拉黑
 };
 const LINK_GUARD_CYCLE = ['off', 'new', 'all'];
 const LINK_GUARD_LABEL = { off: '关', new: '新人24h', all: '全体' };
 const TIMEOUT_CYCLE = [60, 120, 300, 600];
 const REPORT_THRESHOLD_CYCLE = [3, 4, 5, 8];
+const REPORT_MUTE_CYCLE = [24, 168, 720, 0]; // 24小时/7天/30天/永久
+const muteLabel = h => h === 0 ? '永久' : h >= 24 && h % 24 === 0 ? `${h / 24} 天` : `${h} 小时`;
 
 function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -395,7 +397,7 @@ class GuardBot {
       `欢迎语：${on(cfg.welcome)}`,
       `清理系统消息：${on(cfg.serviceCleanup)}`,
       `链接拦截：${LINK_GUARD_LABEL[cfg.linkGuard]}`,
-      `举报广告：${on(cfg.report)}（同意 ${cfg.reportThreshold} 票禁言 ${cfg.reportMuteHours} 小时，回复广告发 .R）`,
+      `举报广告：${on(cfg.report)}（同意 ${cfg.reportThreshold} 票${cfg.reportMuteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(cfg.reportMuteHours)}`}，回复广告发 .r）`,
       `禁止艾特群外用户：${LINK_GUARD_LABEL[cfg.mentionGuard]}`,
       `验证超时：${cfg.timeoutSec} 秒`,
       '',
@@ -413,7 +415,8 @@ class GuardBot {
       [btn(`欢迎语 ${cfg.welcome ? '✅' : '❌'}`, 'welcome'), btn(`清理系统消息 ${cfg.serviceCleanup ? '✅' : '❌'}`, 'service')],
       [btn(`链接拦截：${LINK_GUARD_LABEL[cfg.linkGuard]}`, 'link'), btn(`超时：${cfg.timeoutSec}秒`, 'timeout')],
       [btn(`举报广告 ${cfg.report ? '✅' : '❌'}`, 'report'), btn(`举报阈值：${cfg.reportThreshold}票`, 'reportn')],
-      [btn(`禁止艾特群外：${LINK_GUARD_LABEL[cfg.mentionGuard]}`, 'mention')],
+      [btn(`禁止艾特群外：${LINK_GUARD_LABEL[cfg.mentionGuard]}`, 'mention'),
+       btn(`举报禁言：${muteLabel(cfg.reportMuteHours)}`, 'reportmute')],
       [btn('关闭面板', 'close')],
     ] };
   }
@@ -441,6 +444,10 @@ class GuardBot {
       const i = REPORT_THRESHOLD_CYCLE.indexOf(cfg.reportThreshold);
       cfg.reportThreshold = REPORT_THRESHOLD_CYCLE[(i + 1) % REPORT_THRESHOLD_CYCLE.length];
     }
+    else if (action === 'reportmute') {
+      const i = REPORT_MUTE_CYCLE.indexOf(cfg.reportMuteHours);
+      cfg.reportMuteHours = REPORT_MUTE_CYCLE[(i + 1) % REPORT_MUTE_CYCLE.length];
+    }
     else if (action === 'mention') cfg.mentionGuard = LINK_GUARD_CYCLE[(LINK_GUARD_CYCLE.indexOf(cfg.mentionGuard) + 1) % LINK_GUARD_CYCLE.length];
     else if (action === 'timeout') {
       const i = TIMEOUT_CYCLE.indexOf(cfg.timeoutSec);
@@ -460,7 +467,7 @@ class GuardBot {
     return [
       `🚨 <b>广告举报</b>：<a href="tg://user?id=${r.targetId}">${esc(r.targetName)}</a> 的消息被举报为广告。`,
       `同意禁言 <b>${r.yes.length}/${r.threshold}</b> 票 · 不是广告 <b>${r.no.length}/${r.threshold}</b> 票`,
-      `同意达到 ${r.threshold} 票将禁言 ${r.muteHours} 小时并删除该消息；10 分钟内有效，每人一票可改票。`,
+      `同意达到 ${r.threshold} 票将${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}并删除该消息；10 分钟内有效，每人一票可改票。`,
     ].join('\n');
   }
   reportKeyboard(r) {
@@ -522,20 +529,20 @@ class GuardBot {
     const c = this.chat(r.chatId, r.chatTitle);
     c.stats.reportedMuted++;
     this.userRecord(c, { id: r.targetId, first_name: r.targetName }).mutedUntil =
-      Date.now() + r.muteHours * 3600 * 1000;
+      r.muteHours === 0 ? Date.now() + 366 * 86400000 : Date.now() + r.muteHours * 3600 * 1000;
     await this.tryApi('restrictChatMember', {
       chat_id: r.chatId, user_id: r.targetId, permissions: RESTRICTED,
-      until_date: Math.floor(Date.now() / 1000) + r.muteHours * 3600,
+      ...(r.muteHours === 0 ? {} : { until_date: Math.floor(Date.now() / 1000) + r.muteHours * 3600 }),
     });
     await this.tryApi('deleteMessage', { chat_id: r.chatId, message_id: r.targetMsgId });
     if (r.voteMsgId) {
       await this.tryApi('editMessageText', {
         chat_id: r.chatId, message_id: r.voteMsgId, parse_mode: 'HTML',
-        text: `🚨 举报成立（${how}）：<a href="tg://user?id=${r.targetId}">${esc(r.targetName)}</a> 已禁言 ${r.muteHours} 小时，广告消息已删除。`,
+        text: `🚨 举报成立（${how}）：<a href="tg://user?id=${r.targetId}">${esc(r.targetName)}</a> 已${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}，广告消息已删除。`,
       });
     }
     this.logEvent(r.chatId, 'report_mute', { id: r.targetId, first_name: r.targetName },
-      `举报成立（${how}，同意 ${r.yes.length} 票），禁言 ${r.muteHours} 小时`);
+      `举报成立（${how}，同意 ${r.yes.length} 票），${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}`);
     this.save();
   }
   async cancelReport(id, how) {

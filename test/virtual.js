@@ -274,10 +274,29 @@ async function main() {
   await addedBy({ id: 111, first_name: '主人' });
   ok('管理员拉bot进群正常就位', count('leaveChat') === 1 && /已就位/.test(last('sendMessage').params.text));
 
+  // 13e. 举报禁言时长可选（含永久）
+  const panelCb = action => bot.handleUpdate({ callback_query: {
+    id: 'cbx', from: { id: 111, first_name: '群主' }, data: `p:${action}`,
+    message: { message_id: 960, chat } } });
+  await panelCb('reportmute'); await panelCb('reportmute'); await panelCb('reportmute');
+  ok('面板可切到永久禁言', bot.chat(-1001).config.reportMuteHours === 0
+    && /永久/.test(last('editMessageText').params.text));
+  await bot.handleUpdate({ message: { message_id: 971, chat,
+    from: { id: 8001, first_name: '举报者2' }, text: '.r',
+    reply_to_message: { message_id: 970, chat, from: { id: 8002, first_name: '广告号2' }, text: '广告' } } });
+  const rid3 = Object.keys(bot.state.reports)[0];
+  await bot.handleUpdate({ callback_query: { id: 'r8003', from: { id: 111, first_name: '群主' },
+    data: `r:${rid3}:yes`, message: { chat, message_id: 972 } } });
+  ok('举报成立永久禁言（无到期）', last('restrictChatMember').params.user_id === 8002
+    && !('until_date' in last('restrictChatMember').params)
+    && /永久禁言/.test(last('editMessageText').params.text));
+  await panelCb('reportmute');
+  ok('面板可切回24小时', bot.chat(-1001).config.reportMuteHours === 24);
+
   // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 4 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 2 && saved.events.length > 5);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 4 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 3 && saved.events.length > 5);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });
