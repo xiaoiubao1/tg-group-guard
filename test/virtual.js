@@ -252,6 +252,8 @@ async function main() {
   await dmAdmin('/userinfo @newbie_test');
   const infoDm2 = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
   ok('按用户名也能查', infoDm2.params.text.includes('1.2.3.4'));
+  ok('私聊查询群里不发消息', !calls.some(c => c.method === 'sendMessage'
+    && c.params.chat_id === -1001 && /已私发/.test(c.params.text || '')));
   ok('用户信息含IP归属地与设备', infoDm.params.text.includes('1.2.3.4')
     && infoDm.params.text.includes('长沙') && infoDm.params.text.includes('电信')
     && infoDm.params.text.includes('Asia/Shanghai'));
@@ -313,10 +315,63 @@ async function main() {
   await panelCb('reportmute');
   ok('面板可切回24小时', bot.chat(-1001).config.reportMuteHours === 24);
 
+  // 13f. 退群记录与状态
+  const leaver = { id: 9001, first_name: '退群者', is_bot: false };
+  bot.chat(-1001).users['9001'] = { id: 9001, inGroup: true, mutedUntil: Date.now() + 86400000 };
+  await bot.handleUpdate({ message: { message_id: 980, chat, from: leaver, left_chat_member: leaver } });
+  await bot.handleUpdate({ chat_member: { chat,
+    old_chat_member: { status: 'member', user: leaver },
+    new_chat_member: { status: 'left', user: leaver } } });
+  ok('退群只记一次且状态已退群', bot.chat(-1001).users['9001'].leaveCount === 1
+    && bot.chat(-1001).users['9001'].inGroup === false);
+
+  // 13g. 超时提示自动删除
+  bot.chat(-1001).config.timeoutSec = 0.05;
+  bot.chat(-1001).config.expiredPromptDeleteSec = 0.05;
+  await join({ id: 9101, first_name: '超时者', is_bot: false });
+  await sleep(250);
+  ok('超时提示1小时后自动删（测试缩短）', bot.state.pending['-1001:9101']?.expired === true
+    && bot.state.pending['-1001:9101']?.messageId === null);
+  bot.chat(-1001).config.timeoutSec = 600;
+  bot.chat(-1001).config.expiredPromptDeleteSec = 3600;
+
+  // 13h. 关键词/转发/刷屏/同IP/私聊面板
+  const gmsg = (id, from, text, extra = {}) => bot.handleUpdate({ message: {
+    message_id: id, chat, from, text, ...extra } });
+  let delN = count('deleteMessage');
+  await gmsg(1001, { id: 9201, first_name: '广告' }, '兼职刷单日赚500加微信');
+  ok('关键词广告被删', count('deleteMessage') === delN + 1);
+  await gmsg(1002, { id: 111, first_name: '群主' }, '/addword 测试词');
+  await gmsg(1003, { id: 9201, first_name: '广告' }, '这是测试词');
+  ok('自定义关键词生效', count('deleteMessage') === delN + 2);
+  bot.chat(-1001).joinedAt['9202'] = Date.now();
+  await gmsg(1004, { id: 9202, first_name: '新人' }, '转发内容',
+    { forward_origin: { type: 'channel', chat: { id: -999, title: '广告频道' } } });
+  ok('新人转发被删', count('deleteMessage') === delN + 3);
+  for (let i = 0; i < 3; i++) await gmsg(1010 + i, { id: 9203, first_name: '刷屏' }, '重复内容');
+  ok('刷屏禁言10分钟', /刷屏已被禁言/.test(last('sendMessage').params.text)
+    && bot.chat(-1001).users['9203'].mutedUntil > Date.now());
+  await join({ id: 9204, first_name: '同IP号', is_bot: false });
+  const ipToken = bot.state.pending['-1001:9204'].webToken;
+  await bot.submitWebVerify(ipToken, { turnstileToken: 'good-ip', ip: '1.2.3.4', country: 'CN' });
+  ok('同IP多账号提醒管理员', calls.some(c => c.method === 'sendMessage'
+    && c.params.chat_id === 111 && /同 IP 多账号/.test(c.params.text)));
+  await dm2({ id: 111, first_name: '主人' }, '/guard');
+  ok('私聊面板选群', /选择要设置的群/.test(last('sendMessage').params.text));
+  await bot.handleUpdate({ callback_query: { id: 'pc1', from: { id: 111 }, data: 'pchat:-1001',
+    message: { chat: { id: 111, type: 'private' }, message_id: 1020 } } });
+  ok('私聊打开群面板', /入群管理设置/.test(last('editMessageText').params.text)
+    && last('editMessageText').params.reply_markup.inline_keyboard.flat()
+      .some(b => b.callback_data === 'p:keyword:-1001'));
+  await bot.handleUpdate({ callback_query: { id: 'pc2', from: { id: 111 }, data: 'p:keyword:-1001',
+    message: { chat: { id: 111, type: 'private' }, message_id: 1020 } } });
+  ok('私聊面板改设置生效', bot.chat(-1001).config.keywordGuard === false);
+  bot.chat(-1001).config.keywordGuard = true;
+
   // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 5 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 3 && saved.events.length > 5);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 6 && saved.chats['-1001'].stats.failed === 3 && saved.chats['-1001'].stats.reportedMuted === 3 && saved.events.length > 5);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });

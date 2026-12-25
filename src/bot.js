@@ -10,6 +10,7 @@ const DEFAULT_CONFIG = {
   welcome: true,           // 验证通过后发欢迎语
   welcomeText: '欢迎 {name} 加入 {group}！',
   welcomeDeleteSec: 60,    // 欢迎语自动删除秒数，0=不删
+  expiredPromptDeleteSec: 3600, // 超时永久禁言提示自动删除秒数，0=不删
   serviceCleanup: true,    // 删除入群/退群系统消息
   linkGuard: 'all',        // off | new(入群24h内) | all(全体非管理员)，默认禁止链接
   mentionGuard: 'new',     // 禁止艾特群外用户：off | new(仅新人24h) | all(全体非管理员)
@@ -18,6 +19,10 @@ const DEFAULT_CONFIG = {
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
   reportMuteHours: 24,     // 举报成立禁言小时数，0=永久禁言（面板可切）
   evasionLimit: 3,         // 验证中/禁言中退群逃避达到几次拉黑
+  keywordGuard: true,      // 广告关键词拦截
+  keywords: ['加微信', '微信号', '兼职刷单', '刷单', '赌博', '博彩', '代充', '接码', '引流', '日赚', '躺赚', '免费领取', '私聊赚钱', '投资理财', '内部渠道'],
+  forwardGuard: 'new',     // 转发拦截：off | new(新人24h) | all(全体非管理员)
+  floodGuard: true,        // 刷屏拦截（10秒5条或同内容连发3条禁言10分钟）
 };
 const LINK_GUARD_CYCLE = ['off', 'new', 'all'];
 const LINK_GUARD_LABEL = { off: '关', new: '新人24h', all: '全体' };
@@ -66,7 +71,8 @@ class GuardBot {
     this.me = null;
     this.timers = new Map();
     this.reportTimers = new Map();
-    this.adminCache = new Map(); // chatId:userId -> {admin, exp}
+    this.adminCache = new Map();
+    this.flood = new Map(); // chatId:userId -> [{t, text}] // chatId:userId -> {admin, exp}
     this.state = { offset: 0, chats: {}, pending: {}, reports: {}, events: [] };
     this._saveTimer = null;
   }
@@ -179,7 +185,7 @@ class GuardBot {
     this.state.pending[key] = p;
     c.stats.joined++;
     const rec = this.userRecord(c, user);
-    rec.joinedAt = Date.now(); rec.verifiedAt = null;
+    rec.joinedAt = Date.now(); rec.verifiedAt = null; rec.inGroup = true; rec.lastLeaveAt = 0;
     this.logEvent(chatId, type === 'join' ? 'join' : 'join_request', user,
       type === 'join' ? '入群，等待网站验证' : '提交入群申请，等待网站验证');
     this.save();
@@ -214,6 +220,22 @@ class GuardBot {
     }
     this.save();
     this.armTimer(key);
+  }
+  scheduleExpiredPromptDelete(key) {
+    const p = this.state.pending[key];
+    if (!p || !p.messageId || !p.verifyChatId) return;
+    const c = this.chat(p.chatId, p.chatTitle);
+    const sec = c.config.expiredPromptDeleteSec;
+    if (!sec) return;
+    const remainMs = Math.max(0, (p.expiredAt || Date.now()) + sec * 1000 - Date.now());
+    setTimeout(() => {
+      const cur = this.state.pending[key];
+      if (cur && cur.expired && cur.messageId === p.messageId) {
+        this.tryApi('deleteMessage', { chat_id: p.verifyChatId, message_id: p.messageId });
+        cur.messageId = null;
+        this.save();
+      }
+    }, remainMs).unref?.();
   }
   // 重新生成验证链接（旧链接立即作废），新链接重新计时
   regenVerify(key) {
@@ -254,6 +276,7 @@ class GuardBot {
           `${reason}，已永久禁言（私聊机器人重新验证可解禁）`);
       }
       p.expired = true;
+      p.expiredAt = Date.now();
       const rec2 = this.userRecord(c, { id: p.userId, first_name: p.userName });
       rec2.mutedUntil = Date.now() + 366 * 86400000;
       await this.tryApi('restrictChatMember', {
@@ -276,6 +299,7 @@ class GuardBot {
       }
       this.log(`[verify] ${p.userName}(${p.userId}) 在 ${p.chatId} ${reason}，永久禁言`);
       this.save();
+      this.scheduleExpiredPromptDelete(key);
       return;
     }
     delete this.state.pending[key];
@@ -287,6 +311,8 @@ class GuardBot {
       c.stats.passed++;
       c.joinedAt[String(p.userId)] = Date.now();
       rec.verifiedAt = Date.now();
+      rec.mutedUntil = 0;
+      rec.inGroup = true; rec.lastLeaveAt = 0;
       rec.passCount = (rec.passCount || 0) + 1;
       if (p.verifyInfo) Object.assign(rec, p.verifyInfo);
       this.logEvent(p.chatId, 'verify_pass', { id: p.userId, first_name: p.userName },
@@ -319,6 +345,17 @@ class GuardBot {
           chat_id: p.verifyChatId, text: `验证未通过（${reason}），入群申请已被拒绝。`,
         });
         this.log(`[verify] ${p.userName}(${p.userId}) 申请加入 ${p.chatId} ${reason}，已拒绝`);
+      }
+    }
+    if (passed && p.verifyInfo?.lastIp && this.ownerId) {
+      const same = Object.values(c.users).filter(r =>
+        String(r.id) !== String(p.userId) && r.lastIp === p.verifyInfo.lastIp);
+      if (same.length) {
+        const names = same.map(r => `${r.name || r.id}(${r.id})${r.mutedUntil > Date.now() ? '·禁言中' : ''}`).join('、');
+        await this.tryApi('sendMessage', { chat_id: this.ownerId, parse_mode: 'HTML',
+          text: `⚠️ <b>同 IP 多账号提醒</b>\n群「${esc(p.chatTitle || c.title)}」新成员 ${esc(p.userName)}(${p.userId}) 验证 IP ${esc(p.verifyInfo.lastIp)}，与已有账号相同：${esc(names)}` });
+        this.logEvent(p.chatId, 'same_ip', { id: p.userId, first_name: p.userName },
+          `验证 IP 与 ${names} 相同`, { ip: p.verifyInfo.lastIp });
       }
     }
     this.save();
@@ -394,6 +431,9 @@ class GuardBot {
   async handleLeave(chat, user) {
     const c = this.chat(chat.id, chat.title);
     const rec = this.userRecord(c, user);
+    if (rec.lastLeaveAt && Date.now() - rec.lastLeaveAt < 15000) return; // chat_member 与系统消息去重
+    rec.lastLeaveAt = Date.now();
+    rec.inGroup = false;
     rec.leaveCount = (rec.leaveCount || 0) + 1;
     const key = `${chat.id}:${user.id}`;
     const pending = this.state.pending[key];
@@ -428,7 +468,7 @@ class GuardBot {
     }
     for (const key of Object.keys(this.state.pending)) {
       const p = this.state.pending[key];
-      if (p.expired) continue; // 永久禁言中，等用户私聊重新验证
+      if (p.expired) { this.scheduleExpiredPromptDelete(key); continue; } // 永久禁言中，等用户私聊重新验证
       if (p.expiresAt <= Date.now()) await this.finishVerify(key, false, '超时未验证');
       else this.armTimer(key);
     }
@@ -448,6 +488,8 @@ class GuardBot {
       `链接拦截：${LINK_GUARD_LABEL[cfg.linkGuard]}`,
       `举报广告：${on(cfg.report)}（同意 ${cfg.reportThreshold} 票${cfg.reportMuteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(cfg.reportMuteHours)}`}，回复广告发 .r）`,
       `禁止艾特群外用户：${LINK_GUARD_LABEL[cfg.mentionGuard]}`,
+      `关键词拦截：${on(cfg.keywordGuard)}（${(cfg.keywords || []).length} 个词，/addword 词 添加，/delword 词 删除）`,
+      `转发拦截：${LINK_GUARD_LABEL[cfg.forwardGuard]} · 刷屏拦截：${on(cfg.floodGuard)}`,
       `验证超时：${cfg.timeoutSec} 秒`,
       '',
       `统计：入群 ${c.stats.joined} · 通过 ${c.stats.passed} · 未通过 ${c.stats.failed} · 删广告链接 ${c.stats.linkDeleted} · 举报禁言 ${c.stats.reportedMuted}`,
@@ -456,9 +498,10 @@ class GuardBot {
       '改欢迎语：<code>/setwelcome 欢迎 {name} 加入 {group}！</code>',
     ].join('\n');
   }
-  panelKeyboard(c) {
+  panelKeyboard(c, targetChatId = null) {
     const cfg = c.config;
-    const btn = (label, action) => ({ text: label, callback_data: `p:${action}` });
+    const btn = (label, action) => ({ text: label,
+      callback_data: targetChatId ? `p:${action}:${targetChatId}` : `p:${action}` });
     return { inline_keyboard: [
       [btn(`入群验证 ${cfg.verify ? '✅' : '❌'}`, 'verify'), btn(`申请验证 ${cfg.joinReqVerify ? '✅' : '❌'}`, 'joinreq')],
       [btn(`欢迎语 ${cfg.welcome ? '✅' : '❌'}`, 'welcome'), btn(`清理系统消息 ${cfg.serviceCleanup ? '✅' : '❌'}`, 'service')],
@@ -466,20 +509,39 @@ class GuardBot {
       [btn(`举报广告 ${cfg.report ? '✅' : '❌'}`, 'report'), btn(`举报阈值：${cfg.reportThreshold}票`, 'reportn')],
       [btn(`禁止艾特群外：${LINK_GUARD_LABEL[cfg.mentionGuard]}`, 'mention'),
        btn(`举报禁言：${muteLabel(cfg.reportMuteHours)}`, 'reportmute')],
+      [btn(`关键词 ${cfg.keywordGuard ? '✅' : '❌'}`, 'keyword'),
+       btn(`转发拦截：${LINK_GUARD_LABEL[cfg.forwardGuard]}`, 'forward')],
+      [btn(`刷屏拦截 ${cfg.floodGuard ? '✅' : '❌'}`, 'flood')],
       [btn('关闭面板', 'close')],
     ] };
   }
   async handlePanelCallback(cb) {
-    const chatId = cb.message.chat.id;
+    if (cb.data.startsWith('pchat:')) {
+      if (!this.ownerId || Number(cb.from.id) !== Number(this.ownerId)) {
+        await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '只有管理员能用', show_alert: true });
+        return;
+      }
+      const targetId = Number(cb.data.slice(6));
+      const c = this.chat(targetId);
+      await this.tryApi('editMessageText', {
+        chat_id: cb.message.chat.id, message_id: cb.message.message_id, parse_mode: 'HTML',
+        text: this.panelText(c), reply_markup: this.panelKeyboard(c, targetId),
+      });
+      await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id });
+      return;
+    }
+    const parts = cb.data.slice(2).split(':');
+    const action0 = parts[0];
+    const chatId = parts[1] ? Number(parts[1]) : cb.message.chat.id;
     const c = this.chat(chatId, cb.message.chat.title);
     if (!(await this.isAdmin(chatId, cb.from.id))) {
       await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '只有群管理员可以改设置', show_alert: true });
       return;
     }
-    const action = cb.data.slice(2);
+    const action = action0;
     const cfg = c.config;
     if (action === 'close') {
-      await this.tryApi('deleteMessage', { chat_id: chatId, message_id: cb.message.message_id });
+      await this.tryApi('deleteMessage', { chat_id: cb.message.chat.id, message_id: cb.message.message_id });
       await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id });
       return;
     }
@@ -497,6 +559,9 @@ class GuardBot {
       const i = REPORT_MUTE_CYCLE.indexOf(cfg.reportMuteHours);
       cfg.reportMuteHours = REPORT_MUTE_CYCLE[(i + 1) % REPORT_MUTE_CYCLE.length];
     }
+    else if (action === 'keyword') cfg.keywordGuard = !cfg.keywordGuard;
+    else if (action === 'forward') cfg.forwardGuard = LINK_GUARD_CYCLE[(LINK_GUARD_CYCLE.indexOf(cfg.forwardGuard) + 1) % LINK_GUARD_CYCLE.length];
+    else if (action === 'flood') cfg.floodGuard = !cfg.floodGuard;
     else if (action === 'mention') cfg.mentionGuard = LINK_GUARD_CYCLE[(LINK_GUARD_CYCLE.indexOf(cfg.mentionGuard) + 1) % LINK_GUARD_CYCLE.length];
     else if (action === 'timeout') {
       const i = TIMEOUT_CYCLE.indexOf(cfg.timeoutSec);
@@ -504,8 +569,9 @@ class GuardBot {
     }
     this.save();
     await this.tryApi('editMessageText', {
-      chat_id: chatId, message_id: cb.message.message_id, parse_mode: 'HTML',
-      text: this.panelText(c), reply_markup: this.panelKeyboard(c),
+      chat_id: cb.message.chat.id, message_id: cb.message.message_id, parse_mode: 'HTML',
+      text: this.panelText(c),
+      reply_markup: this.panelKeyboard(c, parts[1] ? chatId : null),
     });
     await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '已保存' });
   }
@@ -655,9 +721,10 @@ class GuardBot {
     if (!t) return '未知';
     return new Date(t).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
   }
-  async sendToAdmin(adminId, chatId, text) {
+  async sendToAdmin(adminId, chatId, text, { groupNote = true } = {}) {
     const dm = await this.tryApi('sendMessage', { chat_id: adminId, parse_mode: 'HTML', text });
     if (dm) {
+      if (!groupNote) return; // 私聊查询：群里不发任何消息
       const note = await this.tryApi('sendMessage', { chat_id: chatId, text: '已私发给管理员查看。' });
       if (note) setTimeout(() => this.tryApi('deleteMessage', { chat_id: chatId, message_id: note.message_id }), 10000);
     } else {
@@ -693,6 +760,7 @@ class GuardBot {
     const geo = [r.ipCountry, r.ipRegion, r.ipCity].filter(Boolean).join(' ');
     const lines = [
       `👤 <b>${esc(r.name || displayName(target))}</b>${r.username ? ` @${esc(r.username)}` : ''}（${target.id}）`,
+      `当前状态：${r.inGroup === false ? '已退群' : '在群中'}`,
       `入群时间：${this.fmtTime(r.joinedAt || c.joinedAt[String(target.id)])}`,
       `验证通过：${r.verifiedAt ? this.fmtTime(r.verifiedAt) : '未通过/无记录'}`,
       `入群 IP：${r.lastIp || '无记录'}${geo ? `（${esc(geo)}）` : ''}`,
@@ -704,7 +772,7 @@ class GuardBot {
       `入群 ${r.joinCount || 0} 次 · 验证通过 ${r.passCount || 0} 次 · 退群 ${r.leaveCount || 0} 次 · 逃避 ${r.evadeCount || 0} 次`,
       (r.mutedUntil && r.mutedUntil > Date.now()) ? `禁言中，到期：${this.fmtTime(r.mutedUntil)}` : '',
     ].filter(Boolean);
-    await this.sendToAdmin(msg.from.id, msg.chat.id, lines.join('\n'));
+    await this.sendToAdmin(msg.from.id, msg.chat.id, lines.join('\n'), { groupNote: !msg.fromPrivate });
   }
 
   // ---------- 命令 ----------
@@ -775,7 +843,7 @@ class GuardBot {
           if (!c.users[targetId]) continue;
           if (!isOwner && !(await this.isAdmin(Number(cid), msg.from.id))) continue;
           await this.handleUserInfo({
-            from: msg.from,
+            from: msg.from, fromPrivate: true,
             chat: { id: Number(cid), title: c.title, type: 'supergroup' },
             reply_to_message: { from: { id: Number(targetId) } },
           }, '');
@@ -823,6 +891,18 @@ class GuardBot {
         });
         return;
       }
+      if ((cmd === 'guard' || cmd === 'settings') && isOwner) {
+        const chats = Object.entries(this.state.chats);
+        if (!chats.length) {
+          await this.tryApi('sendMessage', { chat_id: chat.id, text: '还没有群，先把我拉进群。' });
+          return;
+        }
+        await this.tryApi('sendMessage', { chat_id: chat.id, parse_mode: 'HTML',
+          text: '🛡 选择要设置的群：',
+          reply_markup: { inline_keyboard: chats.map(([cid, c]) =>
+            [{ text: c.title || cid, callback_data: `pchat:${cid}` }]) } });
+        return;
+      }
       if (['guard', 'settings', 'logs', 'userinfo', 'setwelcome', 'verify', 'kick', 'ban', 'unban', 'mute', 'unmute'].includes(cmd) && !isOwner) {
         await this.tryApi('sendMessage', {
           chat_id: chat.id,
@@ -856,7 +936,7 @@ class GuardBot {
       await this.tryApi('sendMessage', { chat_id: chat.id, text: `群 ID：${chat.id}\n你的 ID：${msg.from.id}` });
       return;
     }
-    const adminCmds = ['guard', 'settings', 'setwelcome', 'verify', 'kick', 'ban', 'unban', 'mute', 'unmute', 'logs', 'userinfo'];
+    const adminCmds = ['guard', 'settings', 'setwelcome', 'verify', 'kick', 'ban', 'unban', 'mute', 'unmute', 'logs', 'userinfo', 'addword', 'delword', 'words'];
     if (!adminCmds.includes(cmd)) return;
     if (!(await this.isAdmin(chat.id, msg.from.id))) {
       await this.tryApi('sendMessage', { chat_id: chat.id, text: '只有群管理员可以用这个命令。' });
@@ -868,6 +948,25 @@ class GuardBot {
         text: '🔒 日志和用户信息只能管理员私聊机器人查询：私聊发 /logs 或 /userinfo 用户ID。' });
       if (w) setTimeout(() => this.tryApi('deleteMessage',
         { chat_id: chat.id, message_id: w.message_id }), 8000).unref?.();
+      return;
+    }
+    if (cmd === 'addword' || cmd === 'delword' || cmd === 'words') {
+      if (cmd === 'words') {
+        await this.tryApi('sendMessage', { chat_id: chat.id,
+          text: `关键词（${(c.config.keywords || []).length}）：${(c.config.keywords || []).join('、') || '无'}` });
+        return;
+      }
+      const w = args.trim();
+      if (!w) {
+        await this.tryApi('sendMessage', { chat_id: chat.id, text: `用法：/${cmd} 关键词` });
+        return;
+      }
+      c.config.keywords = c.config.keywords || [];
+      if (cmd === 'addword' && !c.config.keywords.includes(w)) c.config.keywords.push(w);
+      if (cmd === 'delword') c.config.keywords = c.config.keywords.filter(x => x !== w);
+      this.save();
+      await this.tryApi('sendMessage', { chat_id: chat.id,
+        text: `${cmd === 'addword' ? '已添加' : '已删除'}关键词「${w}」，现有 ${c.config.keywords.length} 个。` });
       return;
     }
     if (cmd === 'guard' || cmd === 'settings') {
@@ -967,6 +1066,54 @@ class GuardBot {
     c.stats.linkDeleted++;
     this.logEvent(msg.chat.id, 'link_delete', msg.from, '发广告链接被删除');
     await this.punishSpam(msg, c, '本群禁止发链接');
+    return true;
+  }
+  async handleKeywordGuard(msg, c) {
+    if (!c.config.keywordGuard || !msg.from || msg.from.is_bot) return false;
+    const raw = (msg.text || msg.caption || '').toLowerCase().replace(/[\s\-_.·・]/g, '');
+    if (!raw) return false;
+    const hit = (c.config.keywords || []).find(k => k && raw.includes(String(k).toLowerCase().replace(/[\s\-_.·・]/g, '')));
+    if (!hit) return false;
+    if (await this.isAdmin(msg.chat.id, msg.from.id)) return false;
+    this.logEvent(msg.chat.id, 'keyword_delete', msg.from, `发广告关键词「${hit}」被删除`);
+    await this.punishSpam(msg, c, '本群禁止广告内容');
+    return true;
+  }
+  async handleForwardGuard(msg, c) {
+    if (c.config.forwardGuard === 'off' || !msg.from || msg.from.is_bot) return false;
+    if (!msg.forward_origin && !msg.forward_from && !msg.forward_from_chat) return false;
+    if (c.config.forwardGuard === 'new' && !this.isNewMember(c, msg.from.id)) return false;
+    if (await this.isAdmin(msg.chat.id, msg.from.id)) return false;
+    this.logEvent(msg.chat.id, 'forward_delete', msg.from, '转发群外消息被删除');
+    await this.punishSpam(msg, c, '本群禁止转发群外消息');
+    return true;
+  }
+  async handleFloodGuard(msg, c) {
+    if (!c.config.floodGuard || !msg.from || msg.from.is_bot) return false;
+    const key = `${msg.chat.id}:${msg.from.id}`;
+    const now = Date.now();
+    const text = (msg.text || msg.caption || '').trim();
+    const arr = (this.flood.get(key) || []).filter(x => now - x.t < 60000);
+    arr.push({ t: now, text });
+    this.flood.set(key, arr);
+    const recent = arr.filter(x => now - x.t < 10000).length;
+    const dup = text ? arr.filter(x => x.text === text).length : 0;
+    if (recent < 6 && dup < 3) return false;
+    if (await this.isAdmin(msg.chat.id, msg.from.id)) return false;
+    this.flood.set(key, []);
+    await this.tryApi('deleteMessage', { chat_id: msg.chat.id, message_id: msg.message_id });
+    this.userRecord(c, msg.from).mutedUntil = now + 10 * 60000;
+    await this.tryApi('restrictChatMember', {
+      chat_id: msg.chat.id, user_id: msg.from.id, permissions: RESTRICTED,
+      until_date: Math.floor(now / 1000) + 600,
+    });
+    this.logEvent(msg.chat.id, 'flood_mute', msg.from,
+      `刷屏（10秒${recent}条${dup >= 3 ? '，同内容连发' : ''}）禁言10分钟`);
+    const warn = await this.tryApi('sendMessage', { chat_id: msg.chat.id, parse_mode: 'HTML',
+      text: `🔇 ${mention(msg.from)} 刷屏已被禁言 10 分钟。` });
+    if (warn) setTimeout(() => this.tryApi('deleteMessage',
+      { chat_id: msg.chat.id, message_id: warn.message_id }), 15000).unref?.();
+    this.save();
     return true;
   }
   // 禁止艾特不在群里的用户（广告号常 @ 群外账号/频道引流）
@@ -1094,7 +1241,7 @@ class GuardBot {
     }
     if (update.callback_query) {
       const cb = update.callback_query;
-      if (cb.data?.startsWith('p:')) { await this.handlePanelCallback(cb); return; }
+      if (cb.data?.startsWith('p:') || cb.data?.startsWith('pchat:')) { await this.handlePanelCallback(cb); return; }
       if (cb.data?.startsWith('r:')) { await this.handleReportCallback(cb); return; }
       return;
     }
@@ -1106,6 +1253,9 @@ class GuardBot {
         const c = this.chat(chat.id, chat.title);
         // 入群/退群系统消息
         if (msg.new_chat_members || msg.left_chat_member) {
+          if (msg.left_chat_member && !msg.left_chat_member.is_bot) {
+            await this.handleLeave(chat, msg.left_chat_member);
+          }
           if (msg.new_chat_members && c.config.verify) {
             for (const u of msg.new_chat_members) {
               if (!u.is_bot) await this.startVerify({ chatId: chat.id, chatTitle: chat.title, user: u, type: 'join' });
@@ -1127,7 +1277,12 @@ class GuardBot {
       if (isGroup) {
         const c = this.chat(chat.id, chat.title);
         this.recordMember(c, msg.from);
-        if (!(await this.handleLinkGuard(msg, c))) await this.handleMentionGuard(msg, c);
+        if (!(await this.handleLinkGuard(msg, c))
+            && !(await this.handleMentionGuard(msg, c))
+            && !(await this.handleKeywordGuard(msg, c))
+            && !(await this.handleForwardGuard(msg, c))) {
+          await this.handleFloodGuard(msg, c);
+        }
       }
     }
   }
