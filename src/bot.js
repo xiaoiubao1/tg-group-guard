@@ -11,7 +11,8 @@ const DEFAULT_CONFIG = {
   welcomeText: '欢迎 {name} 加入 {group}！',
   welcomeDeleteSec: 60,    // 欢迎语自动删除秒数，0=不删
   serviceCleanup: true,    // 删除入群/退群系统消息
-  linkGuard: 'new',        // off | new(入群24h内) | all(全体非管理员)
+  linkGuard: 'all',        // off | new(入群24h内) | all(全体非管理员)，默认禁止链接
+  mentionGuard: 'new',     // 禁止艾特群外用户：off | new(仅新人24h) | all(全体非管理员)
   timeoutSec: 300,         // 验证超时秒数
   report: true,            // .R 举报广告投票
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
@@ -92,13 +93,14 @@ class GuardBot {
       this.state.chats[key] = {
         title: title || '', config: { ...DEFAULT_CONFIG },
         stats: { joined: 0, passed: 0, failed: 0, linkDeleted: 0, reportedMuted: 0 },
-        joinedAt: {}, strikes: {}, users: {},
+        joinedAt: {}, strikes: {}, users: {}, members: {},
       };
     }
     if (title) this.state.chats[key].title = title;
     const c = this.state.chats[key];
     c.config = { ...DEFAULT_CONFIG, ...c.config };
     c.users = c.users || {};
+    c.members = c.members || {}; // username(小写) -> userId，见过发言/入群的成员
     c.stats = { joined: 0, passed: 0, failed: 0, linkDeleted: 0, reportedMuted: 0, ...c.stats };
     return c;
   }
@@ -125,6 +127,10 @@ class GuardBot {
     r.name = displayName(user);
     if (user.username) r.username = user.username;
     return r;
+  }
+  recordMember(c, user) {
+    if (user?.username) c.members[user.username.toLowerCase()] = user.id;
+    if (user?.id) this.userRecord(c, user);
   }
   async isAdmin(chatId, userId) {
     if (this.ownerId && Number(userId) === this.ownerId) return true;
@@ -360,6 +366,7 @@ class GuardBot {
       `清理系统消息：${on(cfg.serviceCleanup)}`,
       `链接拦截：${LINK_GUARD_LABEL[cfg.linkGuard]}`,
       `举报广告：${on(cfg.report)}（同意 ${cfg.reportThreshold} 票禁言 ${cfg.reportMuteHours} 小时，回复广告发 .R）`,
+      `禁止艾特群外用户：${LINK_GUARD_LABEL[cfg.mentionGuard]}`,
       `验证超时：${cfg.timeoutSec} 秒`,
       '',
       `统计：入群 ${c.stats.joined} · 通过 ${c.stats.passed} · 未通过 ${c.stats.failed} · 删广告链接 ${c.stats.linkDeleted} · 举报禁言 ${c.stats.reportedMuted}`,
@@ -376,6 +383,7 @@ class GuardBot {
       [btn(`欢迎语 ${cfg.welcome ? '✅' : '❌'}`, 'welcome'), btn(`清理系统消息 ${cfg.serviceCleanup ? '✅' : '❌'}`, 'service')],
       [btn(`链接拦截：${LINK_GUARD_LABEL[cfg.linkGuard]}`, 'link'), btn(`超时：${cfg.timeoutSec}秒`, 'timeout')],
       [btn(`举报广告 ${cfg.report ? '✅' : '❌'}`, 'report'), btn(`举报阈值：${cfg.reportThreshold}票`, 'reportn')],
+      [btn(`禁止艾特群外：${LINK_GUARD_LABEL[cfg.mentionGuard]}`, 'mention')],
       [btn('关闭面板', 'close')],
     ] };
   }
@@ -403,6 +411,7 @@ class GuardBot {
       const i = REPORT_THRESHOLD_CYCLE.indexOf(cfg.reportThreshold);
       cfg.reportThreshold = REPORT_THRESHOLD_CYCLE[(i + 1) % REPORT_THRESHOLD_CYCLE.length];
     }
+    else if (action === 'mention') cfg.mentionGuard = LINK_GUARD_CYCLE[(LINK_GUARD_CYCLE.indexOf(cfg.mentionGuard) + 1) % LINK_GUARD_CYCLE.length];
     else if (action === 'timeout') {
       const i = TIMEOUT_CYCLE.indexOf(cfg.timeoutSec);
       cfg.timeoutSec = TIMEOUT_CYCLE[(i + 1) % TIMEOUT_CYCLE.length];
@@ -720,19 +729,14 @@ class GuardBot {
     const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
     if (entities.some(e => e.type === 'url' || e.type === 'text_link')) return true;
     const text = msg.text || msg.caption || '';
-    return /(https?:\/\/|www\.|t\.me\/)/i.test(text);
+    return /(https?:\/\/|www\.|t\.me\/|(^|\s)([a-z0-9-]+\.)+(com|cn|net|org|top|xyz|cc|vip|shop|site|online|live|app|io|me|tv|info|biz)(\/\S*)?)/i.test(text);
   }
-  async handleLinkGuard(msg, c) {
-    if (c.config.linkGuard === 'off' || !msg.from || msg.from.is_bot) return;
-    if (!this.hasLink(msg)) return;
-    if (c.config.linkGuard === 'new') {
-      const joined = c.joinedAt[String(msg.from.id)];
-      if (!joined || Date.now() - joined > 24 * 3600 * 1000) return; // 老成员放行
-    }
-    if (await this.isAdmin(msg.chat.id, msg.from.id)) return;
+  isNewMember(c, userId) {
+    const joined = c.joinedAt[String(userId)];
+    return !!joined && Date.now() - joined <= 24 * 3600 * 1000;
+  }
+  async punishSpam(msg, c, reason) {
     await this.tryApi('deleteMessage', { chat_id: msg.chat.id, message_id: msg.message_id });
-    c.stats.linkDeleted++;
-    this.logEvent(msg.chat.id, 'link_delete', msg.from, '新人发链接被删除');
     const uid = String(msg.from.id);
     c.strikes[uid] = (c.strikes[uid] || 0) + 1;
     this.save();
@@ -744,16 +748,67 @@ class GuardBot {
       });
       const warn = await this.tryApi('sendMessage', {
         chat_id: msg.chat.id, parse_mode: 'HTML',
-        text: `${mention(msg.from)} 多次发广告链接，已禁言 1 小时。`,
+        text: `${mention(msg.from)} 多次${reason}，已禁言 1 小时。`,
       });
       if (warn) setTimeout(() => this.tryApi('deleteMessage', { chat_id: msg.chat.id, message_id: warn.message_id }), 30000);
     } else {
       const warn = await this.tryApi('sendMessage', {
         chat_id: msg.chat.id, parse_mode: 'HTML',
-        text: `${mention(msg.from)} 新人 24 小时内不能发链接，消息已删除（第 ${c.strikes[uid]} 次，满 3 次禁言 1 小时）。`,
+        text: `${mention(msg.from)} ${reason}，消息已删除（第 ${c.strikes[uid]} 次，满 3 次禁言 1 小时）。`,
       });
       if (warn) setTimeout(() => this.tryApi('deleteMessage', { chat_id: msg.chat.id, message_id: warn.message_id }), 15000);
     }
+  }
+  async handleLinkGuard(msg, c) {
+    if (c.config.linkGuard === 'off' || !msg.from || msg.from.is_bot) return false;
+    if (!this.hasLink(msg)) return false;
+    if (c.config.linkGuard === 'new' && !this.isNewMember(c, msg.from.id)) return false;
+    if (await this.isAdmin(msg.chat.id, msg.from.id)) return false;
+    c.stats.linkDeleted++;
+    this.logEvent(msg.chat.id, 'link_delete', msg.from, '发广告链接被删除');
+    await this.punishSpam(msg, c, '本群禁止发链接');
+    return true;
+  }
+  // 禁止艾特不在群里的用户（广告号常 @ 群外账号/频道引流）
+  async handleMentionGuard(msg, c) {
+    if (c.config.mentionGuard === 'off' || !msg.from || msg.from.is_bot) return false;
+    const entities = [...(msg.entities || []), ...(msg.caption_entities || [])];
+    const text = msg.text || msg.caption || '';
+    const mentions = entities.filter(e => e.type === 'mention' || e.type === 'text_mention');
+    // t.me/xxx 也算艾特群外账号（链接拦截已处理新人发链接，这里兜全体模式）
+    const tme = [...text.matchAll(/t\.me\/([A-Za-z0-9_]{4,})/gi)].map(m => m[1]);
+    if (!mentions.length && !tme.length) return false;
+    if (c.config.mentionGuard === 'new' && !this.isNewMember(c, msg.from.id)) return false;
+    if (await this.isAdmin(msg.chat.id, msg.from.id)) return false;
+    // 先刷新管理员名单，避免误伤艾特管理员
+    const admins = await this.tryApi('getChatAdministrators', { chat_id: msg.chat.id });
+    if (Array.isArray(admins)) for (const a of admins) this.recordMember(c, a.user);
+    const known = name => {
+      const n = String(name).toLowerCase();
+      return n === (this.me?.username || '').toLowerCase() || !!c.members[n];
+    };
+    let outsider = null;
+    for (const e of mentions) {
+      if (e.type === 'text_mention' && e.user) {
+        const m = await this.tryApi('getChatMember', { chat_id: msg.chat.id, user_id: e.user.id });
+        if (!m || ['left', 'kicked'].includes(m.status)) { outsider = displayName(e.user); break; }
+        this.recordMember(c, e.user);
+      } else if (e.type === 'mention') {
+        const name = text.slice(e.offset + 1, e.offset + e.length);
+        if (!known(name)) { outsider = '@' + name; break; }
+      }
+    }
+    if (!outsider) {
+      for (const name of tme) {
+        if (!['joinchat', 'addstickers', 'share'].includes(name.toLowerCase()) && !known(name)) {
+          outsider = '@' + name; break;
+        }
+      }
+    }
+    if (!outsider) return false;
+    this.logEvent(msg.chat.id, 'mention_delete', msg.from, `艾特群外用户 ${outsider} 被删除`);
+    await this.punishSpam(msg, c, `不能艾特不在本群的用户（${outsider}）`);
+    return true;
   }
 
   // ---------- update 入口 ----------
@@ -764,6 +819,9 @@ class GuardBot {
       if (chat.type !== 'group' && chat.type !== 'supergroup') return;
       const c = this.chat(chat.id, chat.title);
       const user = cm.new_chat_member.user;
+      if (cm.new_chat_member.status !== 'left' && cm.new_chat_member.status !== 'kicked') {
+        this.recordMember(c, user);
+      }
       const wasOut = ['left', 'kicked'].includes(cm.old_chat_member.status);
       const nowIn = cm.new_chat_member.status === 'member';
       if (wasOut && nowIn && !user.is_bot && c.config.verify) {
@@ -831,7 +889,11 @@ class GuardBot {
       }
       const m = text.match(/^\/([a-zA-Z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
       if (m) { await this.handleCommand(msg, m[1].toLowerCase(), (m[2] || '').trim()); return; }
-      if (isGroup) await this.handleLinkGuard(msg, this.chat(chat.id, chat.title));
+      if (isGroup) {
+        const c = this.chat(chat.id, chat.title);
+        this.recordMember(c, msg.from);
+        if (!(await this.handleLinkGuard(msg, c))) await this.handleMentionGuard(msg, c);
+      }
     }
   }
 }

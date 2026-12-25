@@ -14,7 +14,11 @@ async function api(method, params = {}) {
   calls.push({ method, params });
   if (method === 'sendMessage') return { message_id: ++msgSeq, chat: { id: params.chat_id } };
   if (method === 'getChatMember') {
+    if (params.user_id === 3001) return { status: 'left' };
     return { status: admins.has(`${params.chat_id}:${params.user_id}`) ? 'administrator' : 'member' };
+  }
+  if (method === 'getChatAdministrators') {
+    return [{ user: { id: 111, first_name: '群主', username: 'groupowner' }, status: 'creator' }];
   }
   return true;
 }
@@ -119,12 +123,12 @@ async function main() {
   await bot.handleUpdate({ callback_query: { id: 'p1', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
   ok('面板按钮原地编辑', count('editMessageText') === 1 && count('sendMessage') === sendAfterPanel);
-  ok('链接拦截已切换为全体', bot.chat(-1001).config.linkGuard === 'all');
+  ok('链接拦截已切换为关', bot.chat(-1001).config.linkGuard === 'off');
   await bot.handleUpdate({ callback_query: { id: 'p2', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
   await bot.handleUpdate({ callback_query: { id: 'p3', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
-  ok('链接拦截切回新人24h', bot.chat(-1001).config.linkGuard === 'new');
+  ok('链接拦截切回全体禁止', bot.chat(-1001).config.linkGuard === 'all');
   await bot.handleUpdate({ callback_query: { id: 'p4', from: { id: 222 }, data: 'p:verify',
     message: { chat, message_id: 11 } } });
   ok('非管理员改设置被拦', /只有群管理员/.test(last('answerCallbackQuery').params.text)
@@ -136,8 +140,11 @@ async function main() {
     text: '加我 https://example.com 赚钱' } });
   ok('新人链接被删', count('deleteMessage') === delBefore + 1);
   await bot.handleUpdate({ message: { message_id: 21, chat, from: { id: 777, first_name: '老成员' },
-    text: '分享 https://example.com' } });
-  ok('老成员链接放行', count('deleteMessage') === delBefore + 1);
+    text: '分享 example.com 好东西' } });
+  ok('全体禁止链接含域名型', count('deleteMessage') === delBefore + 2);
+  await bot.handleUpdate({ message: { message_id: 23, chat, from: { id: 111, first_name: '群主' },
+    text: '管理员发 https://example.com' } });
+  ok('管理员链接放行', count('deleteMessage') === delBefore + 2);
 
   // 10. HTTP 验证页：页面含 Turnstile、提交走 siteverify
   await join({ id: 888, first_name: '网页新人', is_bot: false });
@@ -158,6 +165,24 @@ async function main() {
   const health = await fetch(`http://127.0.0.1:${port}/guard/healthz`);
   ok('healthz 正常', health.status === 200);
   server.close();
+
+  // 10b. 禁止艾特群外用户（默认仅新人24h）
+  const mentionMsg = (id, from, name) => ({ message: { message_id: id, chat, from,
+    text: `快来 @${name} 赚钱`, entities: [{ type: 'mention', offset: 3, length: name.length + 1 }] } });
+  const delBeforeM = count('deleteMessage');
+  await bot.handleUpdate(mentionMsg(30, newbie, 'outside_ad'));
+  ok('新人艾特群外用户被删', count('deleteMessage') === delBeforeM + 1);
+  await bot.handleUpdate({ message: { message_id: 31, chat,
+    from: { id: 8888, first_name: '老王', username: 'laowang' }, text: '大家好' } });
+  await bot.handleUpdate(mentionMsg(32, newbie, 'laowang'));
+  ok('艾特群内成员放行', count('deleteMessage') === delBeforeM + 1);
+  await bot.handleUpdate(mentionMsg(33, newbie, 'groupowner'));
+  ok('艾特管理员放行', count('deleteMessage') === delBeforeM + 1);
+  await bot.handleUpdate({ message: { message_id: 34, chat, from: newbie, text: '看这个人',
+    entities: [{ type: 'text_mention', offset: 0, length: 4, user: { id: 3001, first_name: '群外人' } }] } });
+  ok('艾特已退群用户被删', count('deleteMessage') === delBeforeM + 2);
+  await bot.handleUpdate(mentionMsg(35, { id: 777, first_name: '老成员' }, 'outside_ad'));
+  ok('老成员艾特群外默认放行（面板可切全体）', count('deleteMessage') === delBeforeM + 2);
 
   // 11. .R 举报广告：4 票同意禁言
   const adUser = { id: 1001, first_name: '广告号', is_bot: false };
