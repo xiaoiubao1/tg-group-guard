@@ -86,6 +86,8 @@ async function main() {
       { command: 'unban', description: '解封（管理员）' },
       { command: 'mute', description: '禁言，默认60分钟（回复消息，管理员）' },
       { command: 'unmute', description: '解除禁言（回复消息，管理员）' },
+      { command: 'logs', description: '管理员日志，私发查看（管理员）' },
+      { command: 'userinfo', description: '查用户入群IP等信息，回复消息用（管理员）' },
       { command: 'id', description: '查看群和自己的 ID' },
       { command: 'help', description: '使用说明' },
     ],

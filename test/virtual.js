@@ -20,6 +20,9 @@ async function api(method, params = {}) {
 }
 // mock Turnstile：token 以 good- 开头才通过
 async function fetchImpl(url, opts) {
+  if (String(url).includes('ip-api.com')) {
+    return { json: async () => ({ status: 'success', country: '中国', regionName: '湖南', city: '长沙', isp: '电信' }) };
+  }
   assert(String(url).includes('challenges.cloudflare.com/turnstile/v0/siteverify'));
   const body = new URLSearchParams(opts.body.toString());
   return { json: async () => ({ success: String(body.get('response')).startsWith('good-') }) };
@@ -71,7 +74,7 @@ async function main() {
   // 4. Turnstile 不通过 -> 仍禁言；通过 -> 解禁+删提示+欢迎语+私聊通知
   let r = await bot.submitWebVerify(webToken, { turnstileToken: 'bad-1' });
   ok('CF验证不通过被拒', !r.ok && !!bot.state.pending[key]);
-  r = await bot.submitWebVerify(webToken, { turnstileToken: 'good-1', ip: '1.2.3.4' });
+  r = await bot.submitWebVerify(webToken, { turnstileToken: 'good-1', ip: '1.2.3.4', country: 'CN', ua: 'TestUA/1.0', client: { lang: 'zh-CN', tz: 'Asia/Shanghai', platform: 'iPhone', screen: '390x844' } });
   ok('CF验证通过', r.ok);
   ok('通过后解禁', last('restrictChatMember').params.permissions.can_send_messages === true);
   ok('群里提示消息被删', count('deleteMessage') >= 1);
@@ -156,10 +159,62 @@ async function main() {
   ok('healthz 正常', health.status === 200);
   server.close();
 
-  // 11. 持久化落盘
+  // 11. .R 举报广告：4 票同意禁言
+  const adUser = { id: 1001, first_name: '广告号', is_bot: false };
+  const adMsg = { message_id: 500, chat, from: adUser, text: '加微信赚钱' };
+  await bot.handleUpdate({ message: { message_id: 501, chat,
+    from: { id: 2001, first_name: '群友甲' }, text: '.R', reply_to_message: adMsg } });
+  const voteMsg = last('sendMessage');
+  ok('举报弹出投票消息', /广告举报/.test(voteMsg.params.text)
+    && voteMsg.params.reply_markup.inline_keyboard[0][0].text.includes('1/4'));
+  const reportId = Object.keys(bot.state.reports)[0];
+  await bot.handleUpdate({ callback_query: { id: 'r0', from: adUser, data: `r:${reportId}:no`,
+    message: { chat, message_id: voteMsg.params.message_id || 502 } } });
+  ok('被举报人不能投票', /不能投票/.test(last('answerCallbackQuery').params.text));
+  for (const uid of [2002, 2003]) {
+    await bot.handleUpdate({ callback_query: { id: `r${uid}`, from: { id: uid, first_name: '群友' },
+      data: `r:${reportId}:yes`, message: { chat, message_id: 502 } } });
+  }
+  ok('3票时还没禁言', !!bot.state.reports[reportId]);
+  const restrictBefore = count('restrictChatMember');
+  await bot.handleUpdate({ callback_query: { id: 'r2004', from: { id: 2004, first_name: '群友丁' },
+    data: `r:${reportId}:yes`, message: { chat, message_id: 502 } } });
+  ok('4票同意禁言广告号', count('restrictChatMember') === restrictBefore + 1
+    && last('restrictChatMember').params.user_id === 1001
+    && last('restrictChatMember').params.until_date > Date.now() / 1000 + 23 * 3600);
+  ok('广告消息被删', calls.some(c => c.method === 'deleteMessage' && c.params.message_id === 500));
+  ok('投票消息更新为成立', /举报成立/.test(last('editMessageText').params.text));
+
+  // 12. 举报反对票达阈值取消；管理员举报直接成立
+  const adMsg2 = { message_id: 510, chat, from: { id: 1002, first_name: '疑似广告' }, text: '看看这个' };
+  await bot.handleUpdate({ message: { message_id: 511, chat,
+    from: { id: 2001, first_name: '群友甲' }, text: '.r', reply_to_message: adMsg2 } });
+  const reportId2 = Object.keys(bot.state.reports)[0];
+  for (const uid of [2002, 2003, 2004, 2005]) {
+    await bot.handleUpdate({ callback_query: { id: `n${uid}`, from: { id: uid, first_name: '群友' },
+      data: `r:${reportId2}:no`, message: { chat, message_id: 512 } } });
+  }
+  ok('反对4票举报取消', !bot.state.reports[reportId2] && /举报已取消/.test(last('editMessageText').params.text));
+  const adMsg3 = { message_id: 520, chat, from: { id: 1003, first_name: '广告号2' }, text: '刷单' };
+  await bot.handleUpdate({ message: { message_id: 521, chat,
+    from: { id: 111, first_name: '群主' }, text: '.R', reply_to_message: adMsg3 } });
+  ok('管理员举报直接禁言', last('restrictChatMember').params.user_id === 1003);
+
+  // 13. 管理员日志与用户信息（含入群 IP，私发）
+  await bot.handleUpdate({ message: { message_id: 600, chat, from: { id: 111, first_name: '群主' }, text: '/logs 20' } });
+  const logDm = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
+  ok('日志私发管理员且含IP', !!logDm && /日志/.test(logDm.params.text) && logDm.params.text.includes('1.2.3.4'));
+  await bot.handleUpdate({ message: { message_id: 601, chat, from: { id: 111, first_name: '群主' },
+    text: '/userinfo', reply_to_message: { message_id: 602, chat, from: newbie, text: 'hi' } } });
+  const infoDm = [...calls].reverse().find(c => c.method === 'sendMessage' && c.params.chat_id === 111);
+  ok('用户信息含IP归属地与设备', infoDm.params.text.includes('1.2.3.4')
+    && infoDm.params.text.includes('长沙') && infoDm.params.text.includes('电信')
+    && infoDm.params.text.includes('Asia/Shanghai'));
+
+  // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 3 && saved.chats['-1001'].stats.failed === 2);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 3 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 2 && saved.events.length > 5);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });

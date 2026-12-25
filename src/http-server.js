@@ -49,7 +49,12 @@ async function submitAnswer(payload){
   try{
     const r=await fetch('/guard/verify/submit',{method:'POST',
       headers:{'content-type':'application/json'},
-      body:JSON.stringify(Object.assign({token},payload))});
+      body:JSON.stringify(Object.assign({token,client:{
+        lang:navigator.language||'',
+        tz:(Intl.DateTimeFormat().resolvedOptions().timeZone)||'',
+        platform:navigator.platform||'',
+        screen:screen.width+'x'+screen.height,
+      }},payload))});
     const result=await r.json().catch(()=>({}));
     if(r.ok&&result.ok){
       document.getElementById('card').innerHTML=
@@ -112,6 +117,9 @@ function createGuardHttpServer(bot, log = console.log) {
         const result = await bot.submitWebVerify(String(data.token || ''), {
           turnstileToken: String(data.turnstileToken || ''),
           ip,
+          country: String(req.headers['cf-ipcountry'] || ''),
+          ua: String(req.headers['user-agent'] || ''),
+          client: (data.client && typeof data.client === 'object') ? data.client : null,
         });
         return send(result.ok ? 200 : (result.status || 403),
           'application/json; charset=utf-8', JSON.stringify(result));
