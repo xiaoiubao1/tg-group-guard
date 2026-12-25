@@ -758,7 +758,8 @@ class GuardBot {
         const evs = (this.state.events || []).slice(-n).reverse();
         const lines = evs.length ? evs.map(e => {
           const title = (this.state.chats[String(e.chatId)] || {}).title || e.chatId;
-          return `${this.fmtTime(e.at)} [${esc(title)}] ${esc(e.name)}：${esc(e.detail)}`;
+          const ip = e.ip ? ` IP:${e.ip}${e.country ? `(${e.country})` : ''}` : '';
+          return `${this.fmtTime(e.at || e.t)} [${esc(title)}] ${esc(e.userName || e.name)}：${esc(e.detail)}${ip}`;
         }) : ['暂无日志。'];
         await this.tryApi('sendMessage', {
           chat_id: chat.id, parse_mode: 'HTML',
