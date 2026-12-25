@@ -352,8 +352,6 @@ class GuardBot {
         String(r.id) !== String(p.userId) && r.lastIp === p.verifyInfo.lastIp);
       if (same.length) {
         const names = same.map(r => `${r.name || r.id}(${r.id})${r.mutedUntil > Date.now() ? '·禁言中' : ''}`).join('、');
-        await this.tryApi('sendMessage', { chat_id: this.ownerId, parse_mode: 'HTML',
-          text: `⚠️ <b>同 IP 多账号提醒</b>\n群「${esc(p.chatTitle || c.title)}」新成员 ${esc(p.userName)}(${p.userId}) 验证 IP ${esc(p.verifyInfo.lastIp)}，与已有账号相同：${esc(names)}` });
         this.logEvent(p.chatId, 'same_ip', { id: p.userId, first_name: p.userName },
           `验证 IP 与 ${names} 相同`, { ip: p.verifyInfo.lastIp });
       }

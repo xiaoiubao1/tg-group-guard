@@ -354,8 +354,8 @@ async function main() {
   await join({ id: 9204, first_name: '同IP号', is_bot: false });
   const ipToken = bot.state.pending['-1001:9204'].webToken;
   await bot.submitWebVerify(ipToken, { turnstileToken: 'good-ip', ip: '1.2.3.4', country: 'CN' });
-  ok('同IP多账号提醒管理员', calls.some(c => c.method === 'sendMessage'
-    && c.params.chat_id === 111 && /同 IP 多账号/.test(c.params.text)));
+  ok('同IP多账号只记录不私聊提醒', bot.state.events.some(e => e.type === 'same_ip')
+    && !calls.some(c => c.method === 'sendMessage' && /同 IP 多账号/.test(c.params.text || '')));
   await dm2({ id: 111, first_name: '主人' }, '/guard');
   ok('私聊面板选群', /选择要设置的群/.test(last('sendMessage').params.text));
   await bot.handleUpdate({ callback_query: { id: 'pc1', from: { id: 111 }, data: 'pchat:-1001',
