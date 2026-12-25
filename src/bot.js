@@ -13,7 +13,7 @@ const DEFAULT_CONFIG = {
   serviceCleanup: true,    // 删除入群/退群系统消息
   linkGuard: 'all',        // off | new(入群24h内) | all(全体非管理员)，默认禁止链接
   mentionGuard: 'new',     // 禁止艾特群外用户：off | new(仅新人24h) | all(全体非管理员)
-  timeoutSec: 600,         // 验证超时秒数（默认10分钟，未通过移出并拉黑）
+  timeoutSec: 600,         // 验证链接有效秒数（默认10分钟，超时永久禁言，私聊可重新验证解禁）
   report: true,            // .R 举报广告投票
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
   reportMuteHours: 24,     // 举报成立禁言小时数，0=永久禁言（面板可切）
@@ -188,7 +188,7 @@ class GuardBot {
       await this.tryApi('restrictChatMember', { chat_id: chatId, user_id: user.id, permissions: RESTRICTED });
       const msg = await this.tryApi('sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
-        text: `${mention(user)} 欢迎加入！你已被禁言，请点击下方按钮<b>私聊机器人</b>完成网站验证，通过后解除禁言。<b>${Math.round(c.config.timeoutSec / 60)} 分钟</b>内未通过将被移出群聊并拉入黑名单。`,
+        text: `${mention(user)} 欢迎加入！你已被禁言，请点击下方按钮<b>私聊机器人</b>完成网站验证，通过后解除禁言。验证链接 <b>${Math.round(c.config.timeoutSec / 60)} 分钟</b>内有效；超时未通过将永久禁言，之后私聊机器人重新验证仍可解禁。`,
         reply_markup: { inline_keyboard: [[{
           text: '👉 点我私聊验证',
           url: `https://t.me/${this.me?.username || ''}?start=v_${p.startToken}`,
@@ -215,6 +215,19 @@ class GuardBot {
     this.save();
     this.armTimer(key);
   }
+  // 重新生成验证链接（旧链接立即作废），新链接重新计时
+  regenVerify(key) {
+    const p = this.state.pending[key];
+    if (!p) return null;
+    const c = this.chat(p.chatId, p.chatTitle);
+    p.startToken = this.newToken(12);
+    p.webToken = this.newToken(24);
+    p.expiresAt = Date.now() + c.config.timeoutSec * 1000;
+    p.expired = false;
+    this.save();
+    this.armTimer(key);
+    return p;
+  }
   armTimer(key) {
     this.clearTimer(key);
     const p = this.state.pending[key];
@@ -232,8 +245,40 @@ class GuardBot {
     const p = this.state.pending[key];
     if (!p) return;
     this.clearTimer(key);
-    delete this.state.pending[key];
     const c = this.chat(p.chatId, p.chatTitle);
+    if (!passed && p.type === 'join') {
+      // 超时未验证：永久禁言（不踢不拉黑），保留记录，私聊机器人重新验证可解禁
+      if (!p.expired) {
+        c.stats.failed++;
+        this.logEvent(p.chatId, 'verify_fail', { id: p.userId, first_name: p.userName },
+          `${reason}，已永久禁言（私聊机器人重新验证可解禁）`);
+      }
+      p.expired = true;
+      const rec2 = this.userRecord(c, { id: p.userId, first_name: p.userName });
+      rec2.mutedUntil = Date.now() + 366 * 86400000;
+      await this.tryApi('restrictChatMember', {
+        chat_id: p.chatId, user_id: p.userId, permissions: RESTRICTED,
+      });
+      if (p.messageId && p.verifyChatId) {
+        await this.tryApi('editMessageText', {
+          chat_id: p.verifyChatId, message_id: p.messageId, parse_mode: 'HTML',
+          text: `<a href="tg://user?id=${p.userId}">${esc(p.userName)}</a> 验证链接已过期，已永久禁言。想解禁请点击下方按钮<b>私聊机器人</b>重新生成验证链接。`,
+          reply_markup: { inline_keyboard: [[{
+            text: '👉 私聊机器人重新验证',
+            url: `https://t.me/${this.me?.username || ''}?start=v_${p.startToken}`,
+          }]] },
+        });
+      }
+      if (p.dmChatId) {
+        await this.tryApi('sendMessage', {
+          chat_id: p.dmChatId, text: '验证链接已过期，你已被永久禁言。发送 /start 可重新生成验证链接，通过后解禁。',
+        });
+      }
+      this.log(`[verify] ${p.userName}(${p.userId}) 在 ${p.chatId} ${reason}，永久禁言`);
+      this.save();
+      return;
+    }
+    delete this.state.pending[key];
     if (p.messageId && p.verifyChatId) {
       await this.tryApi('deleteMessage', { chat_id: p.verifyChatId, message_id: p.messageId });
     }
@@ -267,12 +312,8 @@ class GuardBot {
     } else {
       c.stats.failed++;
       this.logEvent(p.chatId, 'verify_fail', { id: p.userId, first_name: p.userName },
-        `${reason}，${p.type === 'join' ? '已移出群聊并拉入黑名单' : '已拒绝入群申请'}`);
-      if (p.type === 'join') {
-        // 超时未通过：移出并拉入黑名单（封禁，不能再加入，管理员 /unban 可解）
-        await this.tryApi('banChatMember', { chat_id: p.chatId, user_id: p.userId });
-        this.log(`[verify] ${p.userName}(${p.userId}) 在 ${p.chatId} ${reason}，已移出并拉黑`);
-      } else {
+        `${reason}，已拒绝入群申请`);
+      {
         await this.tryApi('declineChatJoinRequest', { chat_id: p.chatId, user_id: p.userId });
         await this.tryApi('sendMessage', {
           chat_id: p.verifyChatId, text: `验证未通过（${reason}），入群申请已被拒绝。`,
@@ -300,7 +341,7 @@ class GuardBot {
     const { key, p } = found;
     if (p.expiresAt <= Date.now()) {
       await this.finishVerify(key, false, '超时未验证');
-      return { ok: false, status: 410, error: '验证已超时，请重新加入群聊。' };
+      return { ok: false, status: 410, expired: true, error: '验证链接已过期，请点击下方按钮重新生成。' };
     }
     if (turnstileToken) {
       let data = null;
@@ -342,6 +383,13 @@ class GuardBot {
     }
     return { ok: false, status: 400, error: '缺少验证信息。' };
   }
+  // 网页端重新生成验证链接
+  regenWebVerify(webToken) {
+    const found = this.findPendingBy('webToken', webToken);
+    if (!found) return { ok: false, status: 404, error: '验证链接已失效，请私聊机器人重新验证。' };
+    const p = this.regenVerify(found.key);
+    return { ok: true, url: this.webVerifyUrl(p) };
+  }
   // 退群处理：验证中/禁言中退群算逃避，累计达上限拉黑；禁言未到期重进继续禁言
   async handleLeave(chat, user) {
     const c = this.chat(chat.id, chat.title);
@@ -380,6 +428,7 @@ class GuardBot {
     }
     for (const key of Object.keys(this.state.pending)) {
       const p = this.state.pending[key];
+      if (p.expired) continue; // 永久禁言中，等用户私聊重新验证
       if (p.expiresAt <= Date.now()) await this.finishVerify(key, false, '超时未验证');
       else this.armTimer(key);
     }
@@ -669,11 +718,12 @@ class GuardBot {
           await this.tryApi('sendMessage', { chat_id: chat.id, text: '这个验证链接已失效（可能已超时或已完成）。如仍被禁言，请联系群管理员。' });
           return;
         }
-        const { p } = found;
+        let { p } = found;
         if (Number(msg.from.id) !== Number(p.userId)) {
           await this.tryApi('sendMessage', { chat_id: chat.id, text: '这不是你的验证链接，请让新入群的成员本人点击。' });
           return;
         }
+        if (p.expired || p.expiresAt <= Date.now()) p = this.regenVerify(found.key);
         p.dmChatId = chat.id;
         this.save();
         const remain = Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000));
@@ -683,6 +733,24 @@ class GuardBot {
           reply_markup: { inline_keyboard: [[{ text: '🌐 打开网页验证', url: this.webVerifyUrl(p) }]] },
         });
         return;
+      }
+      // 被永久禁言的用户私聊 /start：重新生成验证链接
+      if (cmd === 'start' || cmd === 'help') {
+        const mine = Object.entries(this.state.pending)
+          .find(([, p]) => Number(p.userId) === Number(msg.from.id) && p.type === 'join');
+        if (mine) {
+          const [key, p0] = mine;
+          const p = (p0.expired || p0.expiresAt <= Date.now()) ? this.regenVerify(key) : p0;
+          p.dmChatId = chat.id;
+          this.save();
+          const remain = Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000));
+          await this.tryApi('sendMessage', {
+            chat_id: chat.id, parse_mode: 'HTML',
+            text: `你正在验证加入「<b>${esc(p.chatTitle || '群聊')}</b>」，验证链接已生成，<b>${remain} 秒</b>内有效，过期可再发 /start 刷新。通过后自动解除禁言。`,
+            reply_markup: { inline_keyboard: [[{ text: '🌐 打开网页验证', url: this.webVerifyUrl(p) }]] },
+          });
+          return;
+        }
       }
       const isOwner = this.ownerId && Number(msg.from.id) === Number(this.ownerId);
       if (cmd === 'logs' && isOwner) {

@@ -10,7 +10,7 @@ function esc(s) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function page({ title, body, token = '', sitekey = '' }) {
+function page({ title, body, token = '', sitekey = '', regen = false }) {
   const tsBlock = sitekey ? `
     <div class="cf-turnstile" data-sitekey="${esc(sitekey)}" data-callback="onTsSuccess"></div>
     <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
@@ -37,11 +37,24 @@ function page({ title, body, token = '', sitekey = '' }) {
   <h1>${esc(title)}</h1>
   <p class="sub">${body}</p>
   ${tsBlock}
+  ${regen ? '<button id="regen" style="background:#2481cc;color:#fff;border:0;border-radius:10px;padding:12px 28px;font-size:16px;cursor:pointer">🔄 重新生成验证链接</button>' : ''}
   <div id="status"></div>
 </div>
 <script>
 const token=${JSON.stringify(token)};
 let submitting=false;
+const regenBtn=document.getElementById('regen');
+if(regenBtn)regenBtn.onclick=async()=>{
+  regenBtn.disabled=true;regenBtn.textContent='正在生成…';
+  try{
+    const r=await fetch('/guard/verify/regen',{method:'POST',
+      headers:{'content-type':'application/json'},body:JSON.stringify({token})});
+    const result=await r.json().catch(()=>({}));
+    if(r.ok&&result.ok&&result.url){location.href=result.url;return;}
+    document.getElementById('status').textContent=result.error||'生成失败，请私聊机器人重新验证。';
+  }catch(e){document.getElementById('status').textContent='网络异常，请稍后重试。';}
+  regenBtn.disabled=false;regenBtn.textContent='🔄 重新生成验证链接';
+};
 async function submitAnswer(payload){
   if(submitting)return; submitting=true;
   const statusEl=document.getElementById('status');
@@ -90,10 +103,17 @@ function createGuardHttpServer(bot, log = console.log) {
       if (req.method === 'GET' && url.pathname === '/guard/verify') {
         const token = url.searchParams.get('t') || '';
         const found = bot.findPendingBy('webToken', token);
-        if (!found || found.p.expiresAt <= Date.now()) {
+        if (!found) {
           return send(410, 'text/html; charset=utf-8', page({
             title: '验证链接已失效',
-            body: '这个链接已超时或已完成验证。如仍被禁言，请联系群管理员，或退群重新加入。',
+            body: '这个链接已完成验证或已被新链接替代。如仍被禁言，请私聊机器人发送 /start 重新验证。',
+          }));
+        }
+        if (found.p.expired || found.p.expiresAt <= Date.now()) {
+          return send(410, 'text/html; charset=utf-8', page({
+            title: '验证链接已过期',
+            body: '链接超过有效时间已过期，你已被永久禁言。点击下方按钮重新生成新链接，完成验证即可解禁。',
+            token, regen: true,
           }));
         }
         return send(200, 'text/html; charset=utf-8', page({
@@ -101,6 +121,15 @@ function createGuardHttpServer(bot, log = console.log) {
           body: '请完成下方的人机验证，通过后即可正常发言。',
           token, sitekey: bot.turnstileSitekey,
         }));
+      }
+      if (req.method === 'POST' && url.pathname === '/guard/verify/regen') {
+        const chunks = [];
+        for await (const c of req) chunks.push(c);
+        let data = {};
+        try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* 空 */ }
+        const result = bot.regenWebVerify(String(data.token || ''));
+        return send(result.ok ? 200 : (result.status || 404),
+          'application/json; charset=utf-8', JSON.stringify(result));
       }
       if (req.method === 'POST' && url.pathname === '/guard/verify/submit') {
         const chunks = [];

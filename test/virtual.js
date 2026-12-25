@@ -55,7 +55,7 @@ async function main() {
   await join(newbie);
   ok('入群被禁言', last('restrictChatMember').params.permissions.can_send_messages === false);
   const prompt = last('sendMessage');
-  ok('群里提示私聊验证', /私聊机器人/.test(prompt.params.text) && /10 分钟/.test(prompt.params.text) && /黑名单/.test(prompt.params.text));
+  ok('群里提示私聊验证', /私聊机器人/.test(prompt.params.text) && /10 分钟/.test(prompt.params.text) && /永久禁言/.test(prompt.params.text));
   const deepLink = prompt.params.reply_markup.inline_keyboard[0][0].url;
   ok('深链指向 bot 私聊', deepLink.startsWith('https://t.me/guard_test_bot?start=v_'));
   const startToken = deepLink.split('start=v_')[1];
@@ -89,11 +89,23 @@ async function main() {
   r = await bot.submitWebVerify(webToken, { turnstileToken: 'good-2' });
   ok('同一链接不能重复用', !r.ok && r.status === 404);
 
-  // 5. 超时未验证 -> 踢出
+  // 5. 超时未验证 -> 永久禁言（不踢），私聊重新生成链接可解禁
   bot.chat(-1001).config.timeoutSec = 0.05;
   await join({ id: 444, first_name: '慢吞吞', is_bot: false });
   await sleep(150);
-  ok('超时移出并拉黑（不解封）', count('banChatMember') === 1 && count('unbanChatMember') === 0);
+  ok('超时永久禁言不踢人', count('banChatMember') === 0
+    && bot.state.pending['-1001:444']?.expired === true
+    && /永久禁言/.test(last('editMessageText').params.text));
+  bot.chat(-1001).config.timeoutSec = 600;
+  const oldWeb = bot.state.pending['-1001:444'].webToken;
+  await bot.handleUpdate({ message: { message_id: 60, chat: { id: 444, type: 'private' },
+    from: { id: 444, first_name: '慢吞吞' }, text: '/start' } });
+  ok('私聊/start重新生成验证链接', bot.state.pending['-1001:444'].webToken !== oldWeb
+    && bot.state.pending['-1001:444'].expired === false
+    && /打开网页验证/.test(last('sendMessage').params.reply_markup.inline_keyboard[0][0].text));
+  const rr = await bot.submitWebVerify(bot.state.pending['-1001:444'].webToken, { turnstileToken: 'good-444' });
+  ok('重新验证通过解禁', rr.ok && !bot.state.pending['-1001:444']
+    && last('restrictChatMember').params.permissions.can_send_messages === true);
   bot.chat(-1001).config.timeoutSec = 600;
 
   // 6. 入群申请 -> 私聊网站验证 -> 通过批准 / 不通过可重试
@@ -122,7 +134,7 @@ async function main() {
   const sendAfterPanel = count('sendMessage');
   await bot.handleUpdate({ callback_query: { id: 'p1', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
-  ok('面板按钮原地编辑', count('editMessageText') === 1 && count('sendMessage') === sendAfterPanel);
+  ok('面板按钮原地编辑', count('editMessageText') >= 1 && count('sendMessage') === sendAfterPanel);
   ok('链接拦截已切换为关', bot.chat(-1001).config.linkGuard === 'off');
   await bot.handleUpdate({ callback_query: { id: 'p2', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
@@ -296,7 +308,7 @@ async function main() {
   // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 4 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 3 && saved.events.length > 5);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 5 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 3 && saved.events.length > 5);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });
