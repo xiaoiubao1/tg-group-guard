@@ -236,10 +236,29 @@ async function main() {
     && infoDm.params.text.includes('长沙') && infoDm.params.text.includes('电信')
     && infoDm.params.text.includes('Asia/Shanghai'));
 
+  // 13b. 退群逃避：验证中退群累计3次拉黑；禁言中退群重进恢复禁言；多次进出每次都要验证
+  const evader = { id: 4001, first_name: '逃避者', is_bot: false };
+  const leave = user => bot.handleUpdate({ chat_member: { chat,
+    old_chat_member: { status: 'restricted', user }, new_chat_member: { status: 'left', user } } });
+  for (let i = 0; i < 3; i++) { await join(evader); await leave(evader); }
+  ok('验证中退群3次拉黑', bot.chat(-1001).users['4001'].evadeCount === 3
+    && calls.some(c => c.method === 'banChatMember' && c.params.user_id === 4001));
+  const mutedUser = { id: 4002, first_name: '禁言者', is_bot: false };
+  bot.chat(-1001).users['4002'] = { id: 4002, mutedUntil: Date.now() + 30 * 60000 };
+  await join(mutedUser);
+  ok('禁言未到期重进恢复禁言', last('restrictChatMember').params.user_id === 4002
+    && /禁言继续/.test(last('sendMessage').params.text)
+    && !bot.state.pending['-1001:4002']);
+  await leave(applicant);
+  await join(applicant);
+  ok('通过过的人重进仍要重新验证', !!bot.state.pending['-1001:555']
+    && bot.chat(-1001).users['555'].passCount >= 1);
+  await bot.submitWebVerify(bot.state.pending['-1001:555'].webToken, { turnstileToken: 'good-again' });
+
   // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 3 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 2 && saved.events.length > 5);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 4 && saved.chats['-1001'].stats.failed === 2 && saved.chats['-1001'].stats.reportedMuted === 2 && saved.events.length > 5);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });

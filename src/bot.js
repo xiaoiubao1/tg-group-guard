@@ -17,6 +17,7 @@ const DEFAULT_CONFIG = {
   report: true,            // .R 举报广告投票
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
   reportMuteHours: 24,     // 举报成立禁言小时数
+  evasionLimit: 3,         // 验证中/禁言中退群逃避达到几次拉黑
 };
 const LINK_GUARD_CYCLE = ['off', 'new', 'all'];
 const LINK_GUARD_LABEL = { off: '关', new: '新人24h', all: '全体' };
@@ -122,7 +123,7 @@ class GuardBot {
   }
   userRecord(c, user) {
     const uid = String(user.id);
-    if (!c.users[uid]) c.users[uid] = { id: user.id };
+    if (!c.users[uid]) c.users[uid] = { id: user.id, joinCount: 0, passCount: 0, leaveCount: 0, evadeCount: 0, mutedUntil: 0 };
     const r = c.users[uid];
     r.name = displayName(user);
     if (user.username) r.username = user.username;
@@ -239,6 +240,7 @@ class GuardBot {
       c.stats.passed++;
       c.joinedAt[String(p.userId)] = Date.now();
       rec.verifiedAt = Date.now();
+      rec.passCount = (rec.passCount || 0) + 1;
       if (p.verifyInfo) Object.assign(rec, p.verifyInfo);
       this.logEvent(p.chatId, 'verify_pass', { id: p.userId, first_name: p.userName },
         p.type === 'join' ? '网站验证通过，已解除禁言' : '网站验证通过，已批准入群',
@@ -337,6 +339,35 @@ class GuardBot {
       return { ok: false, status: 403, error: '人机验证未通过，请刷新页面重试。' };
     }
     return { ok: false, status: 400, error: '缺少验证信息。' };
+  }
+  // 退群处理：验证中/禁言中退群算逃避，累计达上限拉黑；禁言未到期重进继续禁言
+  async handleLeave(chat, user) {
+    const c = this.chat(chat.id, chat.title);
+    const rec = this.userRecord(c, user);
+    rec.leaveCount = (rec.leaveCount || 0) + 1;
+    const key = `${chat.id}:${user.id}`;
+    const pending = this.state.pending[key];
+    const muted = rec.mutedUntil && rec.mutedUntil > Date.now();
+    if (pending || muted) {
+      rec.evadeCount = (rec.evadeCount || 0) + 1;
+      if (pending) {
+        this.clearTimer(key);
+        delete this.state.pending[key];
+        if (pending.messageId && pending.verifyChatId) {
+          await this.tryApi('deleteMessage', { chat_id: pending.verifyChatId, message_id: pending.messageId });
+        }
+      }
+      this.logEvent(chat.id, 'evade_leave', user,
+        `${pending ? '验证中' : '禁言中'}退群逃避（第 ${rec.evadeCount} 次）`);
+      if (rec.evadeCount >= c.config.evasionLimit) {
+        await this.tryApi('banChatMember', { chat_id: chat.id, user_id: user.id });
+        this.logEvent(chat.id, 'evade_ban', user,
+          `多次退群逃避验证/禁言（${rec.evadeCount} 次），已拉入黑名单`);
+      }
+    } else {
+      this.logEvent(chat.id, 'leave', user, '退出群聊');
+    }
+    this.save();
   }
   // 重启后恢复未完成的验证
   async recoverPending() {
@@ -490,6 +521,8 @@ class GuardBot {
     delete this.state.reports[id];
     const c = this.chat(r.chatId, r.chatTitle);
     c.stats.reportedMuted++;
+    this.userRecord(c, { id: r.targetId, first_name: r.targetName }).mutedUntil =
+      Date.now() + r.muteHours * 3600 * 1000;
     await this.tryApi('restrictChatMember', {
       chat_id: r.chatId, user_id: r.targetId, permissions: RESTRICTED,
       until_date: Math.floor(Date.now() / 1000) + r.muteHours * 3600,
@@ -612,6 +645,8 @@ class GuardBot {
       r.platform ? `设备：${esc(r.platform)}${r.screen ? ` ${esc(r.screen)}` : ''}` : '',
       r.ua ? `UA：${esc(r.ua)}` : '',
       `链接违规次数：${c.strikes[String(target.id)] || 0}`,
+      `入群 ${r.joinCount || 0} 次 · 验证通过 ${r.passCount || 0} 次 · 退群 ${r.leaveCount || 0} 次 · 逃避 ${r.evadeCount || 0} 次`,
+      (r.mutedUntil && r.mutedUntil > Date.now()) ? `禁言中，到期：${this.fmtTime(r.mutedUntil)}` : '',
     ].filter(Boolean);
     await this.sendToAdmin(msg.from.id, msg.chat.id, lines.join('\n'));
   }
@@ -710,6 +745,7 @@ class GuardBot {
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已解封 ${displayName(target)}。` });
       } else if (cmd === 'mute') {
         const mins = Math.min(10080, Math.max(1, parseInt(args, 10) || 60));
+        this.userRecord(c, target).mutedUntil = Date.now() + mins * 60 * 1000;
         await this.tryApi('restrictChatMember', {
           chat_id: chat.id, user_id: target.id, permissions: RESTRICTED,
           until_date: Math.floor(Date.now() / 1000) + mins * 60,
@@ -717,6 +753,7 @@ class GuardBot {
         this.logEvent(chat.id, 'admin_mute', target, `被管理员 ${displayName(msg.from)} 禁言 ${mins} 分钟`);
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已禁言 ${displayName(target)} ${mins} 分钟。` });
       } else if (cmd === 'unmute') {
+        this.userRecord(c, target).mutedUntil = 0;
         await this.tryApi('restrictChatMember', { chat_id: chat.id, user_id: target.id, permissions: UNRESTRICTED });
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已解除 ${displayName(target)} 的禁言。` });
       }
@@ -741,6 +778,7 @@ class GuardBot {
     this.save();
     if (c.strikes[uid] >= 3) {
       c.strikes[uid] = 0;
+      this.userRecord(c, msg.from).mutedUntil = Date.now() + 3600 * 1000;
       await this.tryApi('restrictChatMember', {
         chat_id: msg.chat.id, user_id: msg.from.id, permissions: RESTRICTED,
         until_date: Math.floor(Date.now() / 1000) + 3600,
@@ -823,8 +861,33 @@ class GuardBot {
       }
       const wasOut = ['left', 'kicked'].includes(cm.old_chat_member.status);
       const nowIn = cm.new_chat_member.status === 'member';
-      if (wasOut && nowIn && !user.is_bot && c.config.verify) {
-        await this.startVerify({ chatId: chat.id, chatTitle: chat.title, user, type: 'join' });
+      const wasIn = ['member', 'restricted', 'administrator', 'creator'].includes(cm.old_chat_member.status);
+      if (wasIn && cm.new_chat_member.status === 'left' && !user.is_bot) {
+        await this.handleLeave(chat, user);
+        return;
+      }
+      if (wasOut && nowIn && !user.is_bot) {
+        const rec = this.userRecord(c, user);
+        rec.joinCount = (rec.joinCount || 0) + 1;
+        this.save();
+        if (rec.mutedUntil && rec.mutedUntil > Date.now()) {
+          // 禁言未到期就退群重进：禁言继续，不给刷掉
+          await this.tryApi('restrictChatMember', {
+            chat_id: chat.id, user_id: user.id, permissions: RESTRICTED,
+            until_date: Math.floor(rec.mutedUntil / 1000),
+          });
+          const remainMin = Math.ceil((rec.mutedUntil - Date.now()) / 60000);
+          await this.tryApi('sendMessage', {
+            chat_id: chat.id, parse_mode: 'HTML',
+            text: `${mention(user)} 你此前的禁言还没到期（还剩约 ${remainMin} 分钟），退群重进禁言继续。`,
+          });
+          this.logEvent(chat.id, 'rejoin_muted', user, `禁言未到期退群重进，恢复禁言（还剩约 ${remainMin} 分钟）`);
+          return;
+        }
+        // 多次进出也一样：每次入群都要重新验证，不因以前通过过而放行
+        if (c.config.verify) {
+          await this.startVerify({ chatId: chat.id, chatTitle: chat.title, user, type: 'join' });
+        }
       }
       return;
     }
