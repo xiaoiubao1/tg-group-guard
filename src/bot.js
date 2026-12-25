@@ -677,18 +677,43 @@ class GuardBot {
         });
         return;
       }
-      if (cmd === 'start' || cmd === 'help') {
+      const isOwner = this.ownerId && Number(msg.from.id) === Number(this.ownerId);
+      if (cmd === 'logs' && isOwner) {
+        const n = Math.min(50, Math.max(1, parseInt(args, 10) || 20));
+        const evs = (this.state.events || []).slice(-n).reverse();
+        const lines = evs.length ? evs.map(e => {
+          const title = (this.state.chats[String(e.chatId)] || {}).title || e.chatId;
+          return `${this.fmtTime(e.at)} [${esc(title)}] ${esc(e.name)}：${esc(e.detail)}`;
+        }) : ['暂无日志。'];
         await this.tryApi('sendMessage', {
           chat_id: chat.id, parse_mode: 'HTML',
-          text: [
+          text: `<b>全部群最近 ${lines.length} 条日志</b>\n` + lines.join('\n'),
+        });
+        return;
+      }
+      if (['guard', 'settings', 'logs', 'userinfo', 'setwelcome', 'verify', 'kick', 'ban', 'unban', 'mute', 'unmute'].includes(cmd) && !isOwner) {
+        await this.tryApi('sendMessage', {
+          chat_id: chat.id,
+          text: '🛡 我是群聊入群管理机器人。管理功能只有管理员能用；如果你是刚入群的成员，请点群里提示消息的按钮来我这里完成验证。',
+        });
+        return;
+      }
+      if (cmd === 'start' || cmd === 'help' || isOwner) {
+        await this.tryApi('sendMessage', {
+          chat_id: chat.id, parse_mode: 'HTML',
+          text: isOwner ? [
+            '🛡 <b>管理员模式</b>',
+            '',
+            '· 群里发 <code>/guard</code> 打开设置面板',
+            '· 群里 <code>/logs</code> 查日志、回复某人 <code>/userinfo</code> 查入群 IP',
+            '· 私聊我 <code>/logs</code> 查全部群最近日志',
+            '· 只有你能把我拉进新群，其他人拉我会自动退出',
+            '· 新人入群先禁言，私聊完成 CF 网站验证后放行，10 分钟未通过移出拉黑',
+          ].join('\n') : [
             '🛡 我是<b>群聊入群管理机器人</b>。',
             '',
-            '用法：把我拉进群，设为管理员，并打开这三个权限：',
-            '· 删除消息 · 封禁用户 · 限制成员（禁言）',
-            '',
-            '然后在群里发 <code>/guard</code> 打开设置面板。',
-            '新人入群会先被禁言，点按钮私聊我完成 CF 网站验证后放行；超时会被移出。',
-            '开启「申请验证」后，入群申请会先私聊完成网站验证，通过才自动批准。',
+            '如果你刚加入群聊，请点群里提示消息的按钮，在这里完成网站验证，通过后自动解除禁言。',
+            '管理功能只有管理员能用。',
           ].join('\n'),
         });
       }
@@ -907,6 +932,16 @@ class GuardBot {
       if ((chat.type === 'group' || chat.type === 'supergroup')
           && ['member', 'administrator'].includes(cm.new_chat_member.status)
           && ['left', 'kicked'].includes(cm.old_chat_member.status)) {
+        const adder = cm.from;
+        if (this.ownerId && adder && Number(adder.id) !== Number(this.ownerId)) {
+          await this.tryApi('sendMessage', {
+            chat_id: chat.id,
+            text: '🛡 只有机器人管理员才能把我拉进群聊，我先退出了。',
+          });
+          await this.tryApi('leaveChat', { chat_id: chat.id });
+          this.log(`[guard] ${adder.first_name || adder.id} 试图拉我进 ${chat.title || chat.id}，已自动退出`);
+          return;
+        }
         this.chat(chat.id, chat.title);
         this.save();
         await this.tryApi('sendMessage', {

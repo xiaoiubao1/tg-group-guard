@@ -255,6 +255,25 @@ async function main() {
     && bot.chat(-1001).users['555'].passCount >= 1);
   await bot.submitWebVerify(bot.state.pending['-1001:555'].webToken, { turnstileToken: 'good-again' });
 
+  // 13c. 私聊权限与拉群限制
+  const dm2 = (from, text) => bot.handleUpdate({ message: {
+    message_id: 900, chat: { id: from.id, type: 'private' }, from, text } });
+  await dm2({ id: 6001, first_name: '路人' }, '/start');
+  ok('普通人私聊只看到说明', /完成网站验证/.test(last('sendMessage').params.text)
+    && !/设置面板/.test(last('sendMessage').params.text));
+  await dm2({ id: 6001, first_name: '路人' }, '/logs');
+  ok('普通人私聊查不了日志', /只有管理员能用/.test(last('sendMessage').params.text));
+  await dm2({ id: 111, first_name: '主人' }, '/logs');
+  ok('管理员私聊能查全部日志', /全部群最近/.test(last('sendMessage').params.text));
+  const addedBy = from => bot.handleUpdate({ my_chat_member: {
+    chat: { id: -2002, type: 'supergroup', title: '新群' }, from,
+    old_chat_member: { status: 'left', user: { id: 1, is_bot: true } },
+    new_chat_member: { status: 'member', user: { id: 1, is_bot: true } } } });
+  await addedBy({ id: 6001, first_name: '路人' });
+  ok('非管理员拉bot进群自动退出', count('leaveChat') === 1);
+  await addedBy({ id: 111, first_name: '主人' });
+  ok('管理员拉bot进群正常就位', count('leaveChat') === 1 && /已就位/.test(last('sendMessage').params.text));
+
   // 14. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
