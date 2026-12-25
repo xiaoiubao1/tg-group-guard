@@ -599,6 +599,17 @@ class GuardBot {
       this.expireReport(id).catch(e => this.log('[report]', e.message));
     }, Math.max(0, r.expiresAt - Date.now())));
   }
+  userTag(chatId, id, name = '', username = '') {
+    const rec = this.state.chats[String(chatId)]?.users?.[String(id)] || {};
+    const un = username || rec.username || '';
+    return `${name || rec.name || id}${un ? ` @${un}` : ''} (${id})`;
+  }
+  voterList(r, ids) {
+    return ids.map(id => {
+      const v = (r.voters || {})[String(id)] || {};
+      return this.userTag(r.chatId, id, v.name, v.username);
+    }).join('、') || '无';
+  }
   async createReport(msg) {
     const chat = msg.chat;
     const c = this.chat(chat.id, chat.title);
@@ -618,13 +629,16 @@ class GuardBot {
     if (dup) return; // 同一条消息已有进行中的举报
     const r = {
       id: this.newToken(9), chatId: chat.id, chatTitle: chat.title,
-      targetId: target.id, targetName: displayName(target), targetMsgId: targetMsg.message_id,
-      reporterId: msg.from.id, yes: [msg.from.id], no: [],
+      targetId: target.id, targetName: displayName(target), targetUsername: target.username || '',
+      targetMsgId: targetMsg.message_id,
+      reporterId: msg.from.id, reporterName: displayName(msg.from), reporterUsername: msg.from.username || '',
+      voters: { [String(msg.from.id)]: { name: displayName(msg.from), username: msg.from.username || '' } },
+      yes: [msg.from.id], no: [],
       threshold: c.config.reportThreshold, muteHours: c.config.reportMuteHours,
       voteMsgId: null, expiresAt: Date.now() + 10 * 60 * 1000,
     };
     this.state.reports[r.id] = r;
-    this.logEvent(chat.id, 'report', target, `被 ${displayName(msg.from)} 举报广告，投票开始`);
+    this.logEvent(chat.id, 'report', target, `被举报广告，举报人 ${this.userTag(chat.id, msg.from.id, displayName(msg.from), msg.from.username)}，投票开始`);
     const voteMsg = await this.tryApi('sendMessage', {
       chat_id: chat.id, parse_mode: 'HTML', text: this.reportText(r),
       reply_to_message_id: targetMsg.message_id, reply_markup: this.reportKeyboard(r),
@@ -655,8 +669,9 @@ class GuardBot {
         text: `🚨 举报成立（${how}）：<a href="tg://user?id=${r.targetId}">${esc(r.targetName)}</a> 已${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}，广告消息已删除。`,
       });
     }
-    this.logEvent(r.chatId, 'report_mute', { id: r.targetId, first_name: r.targetName },
-      `举报成立（${how}，同意 ${r.yes.length} 票），${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}`);
+    this.logEvent(r.chatId, 'report_mute',
+      { id: r.targetId, first_name: r.targetName, username: r.targetUsername },
+      `举报成立被封禁（${how}，${r.muteHours === 0 ? '永久禁言' : `禁言 ${muteLabel(r.muteHours)}`}）；举报人 ${this.userTag(r.chatId, r.reporterId, r.reporterName, r.reporterUsername)}；同意 ${r.yes.length} 票：${this.voterList(r, r.yes)}；反对 ${r.no.length} 票：${this.voterList(r, r.no)}`);
     this.save();
   }
   async cancelReport(id, how) {
@@ -670,7 +685,9 @@ class GuardBot {
         text: `举报已取消（${how}）：<a href="tg://user?id=${r.targetId}">${esc(r.targetName)}</a> 的消息保留。`,
       });
     }
-    this.logEvent(r.chatId, 'report_cancel', { id: r.targetId, first_name: r.targetName }, `举报取消（${how}）`);
+    this.logEvent(r.chatId, 'report_cancel',
+      { id: r.targetId, first_name: r.targetName, username: r.targetUsername },
+      `举报取消（${how}）；举报人 ${this.userTag(r.chatId, r.reporterId, r.reporterName, r.reporterUsername)}；同意 ${r.yes.length} 票：${this.voterList(r, r.yes)}；反对 ${r.no.length} 票：${this.voterList(r, r.no)}`);
     this.save();
   }
   async expireReport(id) {
@@ -694,6 +711,8 @@ class GuardBot {
       return;
     }
     const admin = await this.isAdmin(r.chatId, cb.from.id);
+    r.voters = r.voters || {};
+    r.voters[String(cb.from.id)] = { name: displayName(cb.from), username: cb.from.username || '' };
     r.yes = r.yes.filter(u => u !== cb.from.id);
     r.no = r.no.filter(u => u !== cb.from.id);
     (vote === 'yes' ? r.yes : r.no).push(cb.from.id);
@@ -995,11 +1014,11 @@ class GuardBot {
       } else if (cmd === 'kick') {
         await this.tryApi('banChatMember', { chat_id: chat.id, user_id: target.id });
         await this.tryApi('unbanChatMember', { chat_id: chat.id, user_id: target.id, only_if_banned: true });
-        this.logEvent(chat.id, 'admin_kick', target, `被管理员 ${displayName(msg.from)} 移出`);
+        this.logEvent(chat.id, 'admin_kick', target, `被管理员 ${this.userTag(chat.id, msg.from.id, displayName(msg.from), msg.from.username)} 移出`);
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已移出 ${displayName(target)}。` });
       } else if (cmd === 'ban') {
         await this.tryApi('banChatMember', { chat_id: chat.id, user_id: target.id });
-        this.logEvent(chat.id, 'admin_ban', target, `被管理员 ${displayName(msg.from)} 封禁`);
+        this.logEvent(chat.id, 'admin_ban', target, `被管理员 ${this.userTag(chat.id, msg.from.id, displayName(msg.from), msg.from.username)} 封禁`);
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已封禁 ${displayName(target)}。` });
       } else if (cmd === 'unban') {
         await this.tryApi('unbanChatMember', { chat_id: chat.id, user_id: target.id, only_if_banned: true });
@@ -1011,7 +1030,7 @@ class GuardBot {
           chat_id: chat.id, user_id: target.id, permissions: RESTRICTED,
           until_date: Math.floor(Date.now() / 1000) + mins * 60,
         });
-        this.logEvent(chat.id, 'admin_mute', target, `被管理员 ${displayName(msg.from)} 禁言 ${mins} 分钟`);
+        this.logEvent(chat.id, 'admin_mute', target, `被管理员 ${this.userTag(chat.id, msg.from.id, displayName(msg.from), msg.from.username)} 禁言 ${mins} 分钟`);
         await this.tryApi('sendMessage', { chat_id: chat.id, text: `已禁言 ${displayName(target)} ${mins} 分钟。` });
       } else if (cmd === 'unmute') {
         this.userRecord(c, target).mutedUntil = 0;
