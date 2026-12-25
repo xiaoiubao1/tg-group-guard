@@ -124,7 +124,8 @@ class GuardBot {
     this.state.events.push({
       t: Date.now(), chatId, type,
       userId: user?.id ?? null, userName: user ? displayName(user) : '',
-      username: user?.username || '', detail, ...extra,
+      username: user?.username || this.state.chats[String(chatId)]?.users?.[String(user?.id)]?.username || '',
+      detail, ...extra,
     });
     if (this.state.events.length > 1000) this.state.events.splice(0, this.state.events.length - 1000);
     this.save();
@@ -869,7 +870,7 @@ class GuardBot {
         const lines = evs.length ? evs.map(e => {
           const title = (this.state.chats[String(e.chatId)] || {}).title || e.chatId;
           const ip = e.ip ? ` IP:${e.ip}${e.country ? `(${e.country})` : ''}` : '';
-          return `${this.fmtTime(e.t)} [${esc(title)}] ${esc(e.userName)}：${esc(e.detail)}${ip}`;
+          return `${this.fmtTime(e.t)} [${esc(title)}] ${esc(e.userName)}${e.username ? ` @${esc(e.username)}` : ''} (${e.userId})：${esc(e.detail)}${ip}`;
         }) : ['暂无日志。'];
         await this.tryApi('sendMessage', { chat_id: chat.id, parse_mode: 'HTML',
           text: `<b>你管理的群最近 ${lines.length} 条日志</b>\n` + lines.join('\n') });
@@ -881,7 +882,7 @@ class GuardBot {
         const lines = evs.length ? evs.map(e => {
           const title = (this.state.chats[String(e.chatId)] || {}).title || e.chatId;
           const ip = e.ip ? ` IP:${e.ip}${e.country ? `(${e.country})` : ''}` : '';
-          return `${this.fmtTime(e.at || e.t)} [${esc(title)}] ${esc(e.userName || e.name)}：${esc(e.detail)}${ip}`;
+          return `${this.fmtTime(e.at || e.t)} [${esc(title)}] ${esc(e.userName || e.name)}${e.username ? ` @${esc(e.username)}` : ''} (${e.userId})：${esc(e.detail)}${ip}`;
         }) : ['暂无日志。'];
         await this.tryApi('sendMessage', {
           chat_id: chat.id, parse_mode: 'HTML',
