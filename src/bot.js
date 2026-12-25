@@ -13,7 +13,7 @@ const DEFAULT_CONFIG = {
   serviceCleanup: true,    // 删除入群/退群系统消息
   linkGuard: 'all',        // off | new(入群24h内) | all(全体非管理员)，默认禁止链接
   mentionGuard: 'new',     // 禁止艾特群外用户：off | new(仅新人24h) | all(全体非管理员)
-  timeoutSec: 300,         // 验证超时秒数
+  timeoutSec: 600,         // 验证超时秒数（默认10分钟，未通过移出并拉黑）
   report: true,            // .R 举报广告投票
   reportThreshold: 4,      // 同意票达到几票禁言（面板可切 3/4/5/8）
   reportMuteHours: 24,     // 举报成立禁言小时数
@@ -185,7 +185,7 @@ class GuardBot {
       await this.tryApi('restrictChatMember', { chat_id: chatId, user_id: user.id, permissions: RESTRICTED });
       const msg = await this.tryApi('sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
-        text: `${mention(user)} 欢迎加入！你已被暂时禁言，请点击下方按钮<b>私聊机器人</b>完成网站验证，<b>${c.config.timeoutSec} 秒</b>内未完成将被移出群聊。`,
+        text: `${mention(user)} 欢迎加入！你已被禁言，请点击下方按钮<b>私聊机器人</b>完成网站验证，通过后解除禁言。<b>${Math.round(c.config.timeoutSec / 60)} 分钟</b>内未通过将被移出群聊并拉入黑名单。`,
         reply_markup: { inline_keyboard: [[{
           text: '👉 点我私聊验证',
           url: `https://t.me/${this.me?.username || ''}?start=v_${p.startToken}`,
@@ -263,12 +263,11 @@ class GuardBot {
     } else {
       c.stats.failed++;
       this.logEvent(p.chatId, 'verify_fail', { id: p.userId, first_name: p.userName },
-        `${reason}，${p.type === 'join' ? '已移出群聊' : '已拒绝入群申请'}`);
+        `${reason}，${p.type === 'join' ? '已移出群聊并拉入黑名单' : '已拒绝入群申请'}`);
       if (p.type === 'join') {
-        // 踢出但不封禁，之后还能重新加入
+        // 超时未通过：移出并拉入黑名单（封禁，不能再加入，管理员 /unban 可解）
         await this.tryApi('banChatMember', { chat_id: p.chatId, user_id: p.userId });
-        await this.tryApi('unbanChatMember', { chat_id: p.chatId, user_id: p.userId, only_if_banned: true });
-        this.log(`[verify] ${p.userName}(${p.userId}) 在 ${p.chatId} ${reason}，已移出`);
+        this.log(`[verify] ${p.userName}(${p.userId}) 在 ${p.chatId} ${reason}，已移出并拉黑`);
       } else {
         await this.tryApi('declineChatJoinRequest', { chat_id: p.chatId, user_id: p.userId });
         await this.tryApi('sendMessage', {

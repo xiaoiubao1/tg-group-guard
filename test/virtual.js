@@ -55,7 +55,7 @@ async function main() {
   await join(newbie);
   ok('入群被禁言', last('restrictChatMember').params.permissions.can_send_messages === false);
   const prompt = last('sendMessage');
-  ok('群里提示私聊验证', /私聊机器人/.test(prompt.params.text));
+  ok('群里提示私聊验证', /私聊机器人/.test(prompt.params.text) && /10 分钟/.test(prompt.params.text) && /黑名单/.test(prompt.params.text));
   const deepLink = prompt.params.reply_markup.inline_keyboard[0][0].url;
   ok('深链指向 bot 私聊', deepLink.startsWith('https://t.me/guard_test_bot?start=v_'));
   const startToken = deepLink.split('start=v_')[1];
@@ -93,8 +93,8 @@ async function main() {
   bot.chat(-1001).config.timeoutSec = 0.05;
   await join({ id: 444, first_name: '慢吞吞', is_bot: false });
   await sleep(150);
-  ok('超时被踢', count('banChatMember') === 1 && count('unbanChatMember') === 1);
-  bot.chat(-1001).config.timeoutSec = 300;
+  ok('超时移出并拉黑（不解封）', count('banChatMember') === 1 && count('unbanChatMember') === 0);
+  bot.chat(-1001).config.timeoutSec = 600;
 
   // 6. 入群申请 -> 私聊网站验证 -> 通过批准 / 不通过可重试
   const applicant = { id: 555, first_name: '申请人', is_bot: false };
@@ -113,7 +113,7 @@ async function main() {
     from: { id: 666, first_name: '申请人2', is_bot: false }, user_chat_id: 666 } });
   await sleep(150);
   ok('申请超时被拒绝', count('declineChatJoinRequest') === 1);
-  bot.chat(-1001).config.timeoutSec = 300;
+  bot.chat(-1001).config.timeoutSec = 600;
 
   // 8. 管理面板：按钮原地编辑，不发新消息
   const beforeSend = count('sendMessage');
