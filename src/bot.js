@@ -1,18 +1,18 @@
 'use strict';
 // tg-group-guard 核心逻辑：与 Telegram API 解耦，api 由外部注入，便于虚拟测试。
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 
 const DEFAULT_CONFIG = {
-  verify: true,            // 入群验证（禁言 + 算术题按钮）
+  verify: true,            // 入群验证总开关
   joinReqVerify: true,     // 入群申请先私聊验证，通过才批准
   welcome: true,           // 验证通过后发欢迎语
   welcomeText: '欢迎 {name} 加入 {group}！',
   welcomeDeleteSec: 60,    // 欢迎语自动删除秒数，0=不删
   serviceCleanup: true,    // 删除入群/退群系统消息
   linkGuard: 'new',        // off | new(入群24h内) | all(全体非管理员)
-  timeoutSec: 120,         // 验证超时秒数
-  maxWrong: 3,             // 答错上限
+  timeoutSec: 300,         // 验证超时秒数
 };
 const LINK_GUARD_CYCLE = ['off', 'new', 'all'];
 const LINK_GUARD_LABEL = { off: '关', new: '新人24h', all: '全体' };
@@ -44,12 +44,17 @@ const UNRESTRICTED = {
 };
 
 class GuardBot {
-  constructor({ api, dataDir, ownerId = null, log = console.log, rng = Math.random }) {
+  constructor({ api, dataDir, ownerId = null, log = console.log, rng = Math.random,
+                publicBaseUrl = '', turnstileSitekey = '', turnstileSecret = '', fetchImpl = fetch }) {
     this.api = api;
     this.dataDir = dataDir;
     this.ownerId = ownerId ? Number(ownerId) : null;
     this.log = log;
     this.rng = rng;
+    this.publicBaseUrl = String(publicBaseUrl || '').replace(/\/+$/, '');
+    this.turnstileSitekey = turnstileSitekey || '';
+    this.turnstileSecret = turnstileSecret || '';
+    this.fetchImpl = fetchImpl;
     this.me = null;
     this.timers = new Map();
     this.adminCache = new Map(); // chatId:userId -> {admin, exp}
@@ -106,36 +111,35 @@ class GuardBot {
     this.adminCache.set(key, { admin, exp: Date.now() + 5 * 60 * 1000 });
     return admin;
   }
-  makeQuestion() {
-    const a = 2 + Math.floor(this.rng() * 8);
-    const b = 2 + Math.floor(this.rng() * 8);
-    const plus = this.rng() < 0.5;
-    const [x, y] = plus ? [a, b] : [Math.max(a, b), Math.min(a, b)];
-    const answer = plus ? x + y : x - y;
-    const opts = new Set([answer]);
-    while (opts.size < 3) {
-      const d = answer + (Math.floor(this.rng() * 5) - 2 || 3);
-      if (d >= 0) opts.add(d);
+
+  webConfigured() {
+    return !!(this.publicBaseUrl && this.turnstileSitekey && this.turnstileSecret);
+  }
+  newToken(bytes = 18) { return crypto.randomBytes(bytes).toString('base64url'); }
+  findPendingBy(field, token) {
+    if (!token) return null;
+    for (const [key, p] of Object.entries(this.state.pending)) {
+      if (p[field] && p[field] === token) return { key, p };
     }
-    const options = [...opts].sort(() => this.rng() - 0.5);
-    return { text: `${x} ${plus ? '+' : '-'} ${y} = ?`, answer, options };
+    return null;
   }
-  verifyKeyboard(chatId, userId, options) {
-    return { inline_keyboard: [options.map(o => ({
-      text: String(o), callback_data: `v:${chatId}:${userId}:${o}`,
-    }))] };
-  }
+  webVerifyUrl(p) { return `${this.publicBaseUrl}/guard/verify?t=${encodeURIComponent(p.webToken)}`; }
 
   // ---------- 验证流程 ----------
   async startVerify({ chatId, chatTitle, user, type, userChatId }) {
     const c = this.chat(chatId, chatTitle);
     const key = `${chatId}:${user.id}`;
     if (this.state.pending[key]) return; // 已在验证中，去重
-    const q = this.makeQuestion();
+    if (!this.webConfigured()) {
+      // 只支持 CF Turnstile 网站验证；未配置时不做验证，避免把新人锁死
+      this.log('[verify] Turnstile 未配置（PUBLIC_BASE_URL/TURNSTILE_SITEKEY/TURNSTILE_SECRET），跳过入群验证');
+      return;
+    }
     const p = {
       chatId, chatTitle: chatTitle || c.title, userId: user.id,
       userName: displayName(user), type, userChatId: userChatId || null,
-      answer: q.answer, attempts: 0, messageId: null, verifyChatId: null,
+      startToken: this.newToken(12), webToken: this.newToken(24), dmChatId: null,
+      messageId: null, verifyChatId: null,
       expiresAt: Date.now() + c.config.timeoutSec * 1000,
     };
     this.state.pending[key] = p;
@@ -145,15 +149,18 @@ class GuardBot {
       await this.tryApi('restrictChatMember', { chat_id: chatId, user_id: user.id, permissions: RESTRICTED });
       const msg = await this.tryApi('sendMessage', {
         chat_id: chatId, parse_mode: 'HTML',
-        text: `${mention(user)} 欢迎加入！请在 <b>${c.config.timeoutSec} 秒</b>内完成验证，否则将被移出群聊。\n\n<b>${esc(q.text)}</b>`,
-        reply_markup: this.verifyKeyboard(chatId, user.id, q.options),
+        text: `${mention(user)} 欢迎加入！你已被暂时禁言，请点击下方按钮<b>私聊机器人</b>完成网站验证，<b>${c.config.timeoutSec} 秒</b>内未完成将被移出群聊。`,
+        reply_markup: { inline_keyboard: [[{
+          text: '👉 点我私聊验证',
+          url: `https://t.me/${this.me?.username || ''}?start=v_${p.startToken}`,
+        }]] },
       });
       if (msg) { p.messageId = msg.message_id; p.verifyChatId = chatId; }
     } else { // request：私聊验证
       const msg = await this.tryApi('sendMessage', {
         chat_id: userChatId, parse_mode: 'HTML',
-        text: `你申请加入「<b>${esc(chatTitle || c.title)}</b>」，请在 <b>${c.config.timeoutSec} 秒</b>内完成验证，通过后自动批准。\n\n<b>${esc(q.text)}</b>`,
-        reply_markup: this.verifyKeyboard(chatId, user.id, q.options),
+        text: `你申请加入「<b>${esc(chatTitle || c.title)}</b>」，请在 <b>${c.config.timeoutSec} 秒</b>内完成网站验证，通过后自动批准。`,
+        reply_markup: { inline_keyboard: [[{ text: '🌐 打开网页验证', url: this.webVerifyUrl(p) }]] },
       });
       if (!msg) {
         // 私聊发不出去：不自动批准，留给管理员手动处理
@@ -196,6 +203,12 @@ class GuardBot {
       c.joinedAt[String(p.userId)] = Date.now();
       if (p.type === 'join') {
         await this.tryApi('restrictChatMember', { chat_id: p.chatId, user_id: p.userId, permissions: UNRESTRICTED });
+        if (p.dmChatId) {
+          await this.tryApi('sendMessage', {
+            chat_id: p.dmChatId, parse_mode: 'HTML',
+            text: `✅ 验证通过，你在「<b>${esc(p.chatTitle || c.title)}</b>」的禁言已解除，可以正常发言了。`,
+          });
+        }
         if (c.config.welcome) await this.sendWelcome(c, p);
       } else {
         await this.tryApi('approveChatJoinRequest', { chat_id: p.chatId, user_id: p.userId });
@@ -233,6 +246,35 @@ class GuardBot {
       }, c.config.welcomeDeleteSec * 1000);
     }
   }
+  // 网站验证提交（仅 CF Turnstile），http-server 调用
+  async submitWebVerify(webToken, { turnstileToken = '', ip = '' } = {}) {
+    const found = this.findPendingBy('webToken', webToken);
+    if (!found) return { ok: false, status: 404, error: '验证链接已失效，请回群里重新加入或联系管理员。' };
+    const { key, p } = found;
+    if (p.expiresAt <= Date.now()) {
+      await this.finishVerify(key, false, '超时未验证');
+      return { ok: false, status: 410, error: '验证已超时，请重新加入群聊。' };
+    }
+    if (turnstileToken) {
+      let data = null;
+      try {
+        const body = new URLSearchParams({
+          secret: this.turnstileSecret, response: turnstileToken,
+          ...(ip ? { remoteip: ip } : {}),
+        });
+        const res = await this.fetchImpl('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+          method: 'POST', body, signal: AbortSignal.timeout(10000),
+        });
+        data = await res.json().catch(() => null);
+      } catch (e) { this.log('[turnstile] siteverify 失败:', e.message); }
+      if (data?.success) {
+        await this.finishVerify(key, true);
+        return { ok: true };
+      }
+      return { ok: false, status: 403, error: '人机验证未通过，请刷新页面重试。' };
+    }
+    return { ok: false, status: 400, error: '缺少验证信息。' };
+  }
   // 重启后恢复未完成的验证
   async recoverPending() {
     for (const key of Object.keys(this.state.pending)) {
@@ -249,7 +291,7 @@ class GuardBot {
     return [
       `🛡 <b>入群管理设置</b>（${esc(c.title || '本群')}）`,
       '',
-      `入群验证：${on(cfg.verify)}`,
+      `入群验证：${on(cfg.verify)}（私聊+CF网站验证）`,
       `申请验证：${on(cfg.joinReqVerify)}`,
       `欢迎语：${on(cfg.welcome)}`,
       `清理系统消息：${on(cfg.serviceCleanup)}`,
@@ -307,6 +349,27 @@ class GuardBot {
     const chat = msg.chat;
     const isGroup = chat.type === 'group' || chat.type === 'supergroup';
     if (!isGroup) {
+      if (cmd === 'start' && args.startsWith('v_')) {
+        const found = this.findPendingBy('startToken', args.slice(2));
+        if (!found) {
+          await this.tryApi('sendMessage', { chat_id: chat.id, text: '这个验证链接已失效（可能已超时或已完成）。如仍被禁言，请联系群管理员。' });
+          return;
+        }
+        const { p } = found;
+        if (Number(msg.from.id) !== Number(p.userId)) {
+          await this.tryApi('sendMessage', { chat_id: chat.id, text: '这不是你的验证链接，请让新入群的成员本人点击。' });
+          return;
+        }
+        p.dmChatId = chat.id;
+        this.save();
+        const remain = Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000));
+        await this.tryApi('sendMessage', {
+          chat_id: chat.id, parse_mode: 'HTML',
+          text: `你正在验证加入「<b>${esc(p.chatTitle || '群聊')}</b>」，请在 <b>${remain} 秒</b>内点击下方按钮完成网站验证，通过后自动解除禁言。`,
+          reply_markup: { inline_keyboard: [[{ text: '🌐 打开网页验证', url: this.webVerifyUrl(p) }]] },
+        });
+        return;
+      }
       if (cmd === 'start' || cmd === 'help') {
         await this.tryApi('sendMessage', {
           chat_id: chat.id, parse_mode: 'HTML',
@@ -317,8 +380,8 @@ class GuardBot {
             '· 删除消息 · 封禁用户 · 限制成员（禁言）',
             '',
             '然后在群里发 <code>/guard</code> 打开设置面板。',
-            '新人入群会先被禁言，答对算术题才放行；超时或答错 3 次会被移出。',
-            '开启「申请验证」后，入群申请会先私聊答题，通过才自动批准。',
+            '新人入群会先被禁言，点按钮私聊我完成 CF 网站验证后放行；超时会被移出。',
+            '开启「申请验证」后，入群申请会先私聊完成网站验证，通过才自动批准。',
           ].join('\n'),
         });
       }
@@ -469,36 +532,6 @@ class GuardBot {
     if (update.callback_query) {
       const cb = update.callback_query;
       if (cb.data?.startsWith('p:')) { await this.handlePanelCallback(cb); return; }
-      if (cb.data?.startsWith('v:')) {
-        const [, chatId, userId, ans] = cb.data.split(':');
-        const key = `${chatId}:${userId}`;
-        const p = this.state.pending[key];
-        if (!p) {
-          await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '验证已结束', show_alert: true });
-          return;
-        }
-        if (Number(cb.from.id) !== Number(userId)) {
-          await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '这不是你的验证，别乱点', show_alert: true });
-          return;
-        }
-        if (Number(ans) === p.answer) {
-          await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '验证通过 ✅' });
-          await this.finishVerify(key, true);
-        } else {
-          p.attempts++;
-          const c = this.chat(p.chatId, p.chatTitle);
-          if (p.attempts >= c.config.maxWrong) {
-            await this.tryApi('answerCallbackQuery', { callback_query_id: cb.id, text: '答错次数过多', show_alert: true });
-            await this.finishVerify(key, false, `答错 ${p.attempts} 次`);
-          } else {
-            this.save();
-            await this.tryApi('answerCallbackQuery', {
-              callback_query_id: cb.id, show_alert: true,
-              text: `答错了，还剩 ${c.config.maxWrong - p.attempts} 次机会`,
-            });
-          }
-        }
-      }
       return;
     }
     if (update.message) {

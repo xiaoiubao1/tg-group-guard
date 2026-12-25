@@ -4,8 +4,8 @@ Telegram 群聊入群管理机器人。零依赖（Node.js ≥ 18 自带 fetch�
 
 ## 功能
 
-- **入群验证**：新人入群先禁言，发算术题按钮（3 选 1），答对放行；超时（默认 120 秒）或答错 3 次移出群聊（不封禁，可重新加入）
-- **入群申请验证**：群开启「需要批准才能加入」时，申请者先收到私聊验证题，通过自动批准，超时/答错自动拒绝；私聊发不出去则留给管理员手动处理
+- **入群验证**（只支持 CF Turnstile 网站验证）：新人入群先禁言，群里弹出提示消息，点按钮私聊机器人，私聊里弹出「🌐 打开网页验证」，完成 Turnstile 后自动解除禁言；超时（默认 300 秒）移出群聊（不封禁，可重新加入）
+- **入群申请验证**：群开启「需要批准才能加入」时，申请者先收到私聊网站验证，通过自动批准，超时自动拒绝；私聊发不出去则留给管理员手动处理
 - **欢迎语**：验证通过后发送，支持 `{name}`（新人）和 `{group}`（群名）占位符，默认 60 秒后自动删除
 - **链接拦截**：新人入群 24 小时内发链接自动删除并警告，满 3 次禁言 1 小时；可切换为全体非管理员拦截或关闭
 - **清理系统消息**：自动删除入群/退群提示
@@ -18,14 +18,21 @@ Telegram 群聊入群管理机器人。零依赖（Node.js ≥ 18 自带 fetch�
 1. 在 [@BotFather](https://t.me/BotFather) 用 `/newbot` 建机器人，然后：
    - `/setprivacy` → 选这个机器人 → **Disable**（否则看不到群里的普通消息，链接拦截失效）
    - `/setjoingroups` → **Enable**
-2. 把 token 填进 `.env`（参考 `.env.example`），`OWNER_ID` 填你自己的 Telegram 数字 ID（可选，填了你在任何群都能开面板）：
+2. 在 Cloudflare 建一个 Turnstile 小部件，主机名填验证页域名；把验证页经 Cloudflare Tunnel 指到本机 `HTTP_PORT`（默认 8788），例如已有域名 `bot.example.com` 时加一条 Published application 路由：子域 `bot`、域名 `example.com`、Path `^/guard/.*$`、Service `http://localhost:8788`。
+3. 把配置填进 `.env`（参考 `.env.example`）：
 
    ```ini
    BOT_TOKEN=123456:ABC-DEF...
    OWNER_ID=123456789
+   PUBLIC_BASE_URL=https://bot.example.com
+   TURNSTILE_SITEKEY=0x4AAAAAAA...
+   TURNSTILE_SECRET=0x4AAAAAAA...
+   HTTP_PORT=8788
    ```
 
-3. 启动：
+   `OWNER_ID` 可选，填了你在任何群都能开面板。Turnstile 未配置时入群验证会自动跳过（不会把新人锁死）。
+
+4. 启动：
 
    ```sh
    ./start.sh        # 后台启动，日志 logs/guard.log
@@ -33,8 +40,8 @@ Telegram 群聊入群管理机器人。零依赖（Node.js ≥ 18 自带 fetch�
    nohup ./watchdog.sh >> logs/watchdog.log 2>&1 &   # 看门狗：挂了自动拉起
    ```
 
-4. 把机器人拉进群，设为**管理员**，打开三个权限：**删除消息、封禁用户、限制成员**。
-5. 管理员在群里发 `/guard` 打开设置面板，按需调整。
+5. 把机器人拉进群，设为**管理员**，打开三个权限：**删除消息、封禁用户、限制成员**。
+6. 管理员在群里发 `/guard` 打开设置面板，按需调整。
 
 ## 测试
 

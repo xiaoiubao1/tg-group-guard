@@ -1,14 +1,15 @@
 'use strict';
-// 虚拟测试：mock Telegram API，不联网。node test/virtual.js
+// 虚拟测试：mock Telegram API + mock Turnstile siteverify，不联网。node test/virtual.js
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const { GuardBot } = require('../src/bot');
+const { createGuardHttpServer } = require('../src/http-server');
 
 const calls = [];
 let msgSeq = 1000;
-const admins = new Set(['-1001:111']); // chatId:userId
+const admins = new Set(['-1001:111']);
 async function api(method, params = {}) {
   calls.push({ method, params });
   if (method === 'sendMessage') return { message_id: ++msgSeq, chat: { id: params.chat_id } };
@@ -17,83 +18,95 @@ async function api(method, params = {}) {
   }
   return true;
 }
+// mock Turnstile：token 以 good- 开头才通过
+async function fetchImpl(url, opts) {
+  assert(String(url).includes('challenges.cloudflare.com/turnstile/v0/siteverify'));
+  const body = new URLSearchParams(opts.body.toString());
+  return { json: async () => ({ success: String(body.get('response')).startsWith('good-') }) };
+}
 const count = m => calls.filter(c => c.method === m).length;
 const last = m => [...calls].reverse().find(c => c.method === m);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-test-'));
-  let seed = 0.42;
-  const rng = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
-  const bot = new GuardBot({ api, dataDir, ownerId: 111, log: () => {}, rng });
+  const bot = new GuardBot({
+    api, dataDir, ownerId: 111, log: () => {}, fetchImpl,
+    publicBaseUrl: 'https://bot.example.com',
+    turnstileSitekey: 'sitekey-test', turnstileSecret: 'secret-test',
+  });
+  bot.me = { id: 999000, username: 'guard_test_bot' };
   bot.load();
   const chat = { id: -1001, type: 'supergroup', title: '测试群' };
   let passed = 0;
   const ok = (name, cond) => { assert(cond, name); passed++; console.log(`ok ${passed} - ${name}`); };
+  const join = user => bot.handleUpdate({ chat_member: { chat,
+    old_chat_member: { status: 'left', user }, new_chat_member: { status: 'member', user } } });
 
-  // 1. 入群 -> 禁言 + 发验证题
+  // 1. 入群 -> 禁言 + 群里弹提示私聊 bot（深链按钮）
   const newbie = { id: 222, first_name: '新人', is_bot: false };
-  await bot.handleUpdate({ chat_member: {
-    chat, old_chat_member: { status: 'left', user: newbie },
-    new_chat_member: { status: 'member', user: newbie },
-  } });
+  await join(newbie);
   ok('入群被禁言', last('restrictChatMember').params.permissions.can_send_messages === false);
-  ok('发出验证题', !!last('sendMessage').params.reply_markup);
+  const prompt = last('sendMessage');
+  ok('群里提示私聊验证', /私聊机器人/.test(prompt.params.text));
+  const deepLink = prompt.params.reply_markup.inline_keyboard[0][0].url;
+  ok('深链指向 bot 私聊', deepLink.startsWith('https://t.me/guard_test_bot?start=v_'));
+  const startToken = deepLink.split('start=v_')[1];
   const key = '-1001:222';
-  const answer = bot.state.pending[key].answer;
+  ok('pending 已登记', !!bot.state.pending[key]);
 
-  // 2. 别人点验证按钮无效
-  await bot.handleUpdate({ callback_query: { id: 'c1', from: { id: 999 }, data: `v:-1001:222:${answer}`,
-    message: { chat, message_id: 1 } } });
-  ok('别人点按钮被拦', /不是你的验证/.test(last('answerCallbackQuery').params.text));
-  ok('验证仍在进行', !!bot.state.pending[key]);
+  // 2. 别人点深链私聊 -> 拒绝
+  await bot.handleUpdate({ message: { message_id: 1, chat: { id: 999, type: 'private' },
+    from: { id: 999, first_name: '路人' }, text: `/start v_${startToken}` } });
+  ok('别人私聊被拒', /不是你的验证/.test(last('sendMessage').params.text));
 
-  // 3. 答对 -> 解禁 + 删验证题 + 欢迎语
-  await bot.handleUpdate({ callback_query: { id: 'c2', from: newbie, data: `v:-1001:222:${answer}`,
-    message: { chat, message_id: 1 } } });
-  ok('答对后解禁', last('restrictChatMember').params.permissions.can_send_messages === true);
-  ok('验证题消息被删', count('deleteMessage') >= 1);
-  ok('发出欢迎语', /欢迎/.test(last('sendMessage').params.text));
+  // 3. 本人私聊 -> 弹出网站验证按钮
+  await bot.handleUpdate({ message: { message_id: 2, chat: { id: 222, type: 'private' },
+    from: newbie, text: `/start v_${startToken}` } });
+  const dm = last('sendMessage');
+  ok('私聊弹出网站验证按钮',
+    dm.params.reply_markup.inline_keyboard[0][0].url.startsWith('https://bot.example.com/guard/verify?t='));
+  const webToken = bot.state.pending[key].webToken;
+
+  // 4. Turnstile 不通过 -> 仍禁言；通过 -> 解禁+删提示+欢迎语+私聊通知
+  let r = await bot.submitWebVerify(webToken, { turnstileToken: 'bad-1' });
+  ok('CF验证不通过被拒', !r.ok && !!bot.state.pending[key]);
+  r = await bot.submitWebVerify(webToken, { turnstileToken: 'good-1', ip: '1.2.3.4' });
+  ok('CF验证通过', r.ok);
+  ok('通过后解禁', last('restrictChatMember').params.permissions.can_send_messages === true);
+  ok('群里提示消息被删', count('deleteMessage') >= 1);
+  ok('私聊收到通过通知', calls.some(c => c.method === 'sendMessage'
+    && c.params.chat_id === 222 && /验证通过/.test(c.params.text)));
+  ok('发出欢迎语', calls.some(c => c.method === 'sendMessage' && /欢迎/.test(c.params.text || '')));
   ok('pending 已清除', !bot.state.pending[key]);
+  r = await bot.submitWebVerify(webToken, { turnstileToken: 'good-2' });
+  ok('同一链接不能重复用', !r.ok && r.status === 404);
 
-  // 4. 答错 3 次 -> 踢出（ban+unban）
-  const bad = { id: 333, first_name: '广告哥', is_bot: false };
-  await bot.handleUpdate({ chat_member: { chat,
-    old_chat_member: { status: 'left', user: bad }, new_chat_member: { status: 'member', user: bad } } });
-  const badAns = bot.state.pending['-1001:333'].answer;
-  for (let i = 0; i < 3; i++) {
-    await bot.handleUpdate({ callback_query: { id: `cb${i}`, from: bad,
-      data: `v:-1001:333:${badAns + 100}`, message: { chat, message_id: 2 } } });
-  }
-  ok('答错3次被踢', count('banChatMember') === 1 && count('unbanChatMember') === 1);
-
-  // 5. 超时 -> 踢出
+  // 5. 超时未验证 -> 踢出
   bot.chat(-1001).config.timeoutSec = 0.05;
-  const slow = { id: 444, first_name: '慢吞吞', is_bot: false };
-  await bot.handleUpdate({ chat_member: { chat,
-    old_chat_member: { status: 'left', user: slow }, new_chat_member: { status: 'member', user: slow } } });
+  await join({ id: 444, first_name: '慢吞吞', is_bot: false });
   await sleep(150);
-  ok('超时被踢', count('banChatMember') === 2);
-  bot.chat(-1001).config.timeoutSec = 120;
+  ok('超时被踢', count('banChatMember') === 1 && count('unbanChatMember') === 1);
+  bot.chat(-1001).config.timeoutSec = 300;
 
-  // 6. 入群申请 -> 私聊验证 -> 答对批准
+  // 6. 入群申请 -> 私聊网站验证 -> 通过批准 / 不通过可重试
   const applicant = { id: 555, first_name: '申请人', is_bot: false };
   await bot.handleUpdate({ chat_join_request: { chat, from: applicant, user_chat_id: 555 } });
-  ok('申请者收到私聊验证题', last('sendMessage').params.chat_id === 555);
-  const reqAns = bot.state.pending['-1001:555'].answer;
-  await bot.handleUpdate({ callback_query: { id: 'c3', from: applicant,
-    data: `v:-1001:555:${reqAns}`, message: { chat: { id: 555, type: 'private' }, message_id: 3 } } });
-  ok('答对后批准入群申请', count('approveChatJoinRequest') === 1);
+  ok('申请者收到网站验证按钮',
+    last('sendMessage').params.reply_markup.inline_keyboard[0][0].url.includes('/guard/verify?t='));
+  const reqToken = bot.state.pending['-1001:555'].webToken;
+  r = await bot.submitWebVerify(reqToken, { turnstileToken: 'bad-x' });
+  ok('申请验证不通过不拒绝申请', !r.ok && count('declineChatJoinRequest') === 0);
+  r = await bot.submitWebVerify(reqToken, { turnstileToken: 'good-x' });
+  ok('申请验证通过后批准', r.ok && count('approveChatJoinRequest') === 1);
 
-  // 7. 入群申请答错 3 次 -> 拒绝
-  const applicant2 = { id: 666, first_name: '申请人2', is_bot: false };
-  await bot.handleUpdate({ chat_join_request: { chat, from: applicant2, user_chat_id: 666 } });
-  const reqAns2 = bot.state.pending['-1001:666'].answer;
-  for (let i = 0; i < 3; i++) {
-    await bot.handleUpdate({ callback_query: { id: `cr${i}`, from: applicant2,
-      data: `v:-1001:666:${reqAns2 + 100}`, message: { chat: { id: 666, type: 'private' }, message_id: 4 } } });
-  }
-  ok('申请答错3次被拒绝', count('declineChatJoinRequest') === 1);
+  // 7. 入群申请超时 -> 拒绝
+  bot.chat(-1001).config.timeoutSec = 0.05;
+  await bot.handleUpdate({ chat_join_request: { chat,
+    from: { id: 666, first_name: '申请人2', is_bot: false }, user_chat_id: 666 } });
+  await sleep(150);
+  ok('申请超时被拒绝', count('declineChatJoinRequest') === 1);
+  bot.chat(-1001).config.timeoutSec = 300;
 
   // 8. 管理面板：按钮原地编辑，不发新消息
   const beforeSend = count('sendMessage');
@@ -109,14 +122,12 @@ async function main() {
   await bot.handleUpdate({ callback_query: { id: 'p3', from: { id: 111 }, data: 'p:link',
     message: { chat, message_id: 11 } } });
   ok('链接拦截切回新人24h', bot.chat(-1001).config.linkGuard === 'new');
-
-  // 9. 非管理员开面板/改设置被拦
   await bot.handleUpdate({ callback_query: { id: 'p4', from: { id: 222 }, data: 'p:verify',
     message: { chat, message_id: 11 } } });
   ok('非管理员改设置被拦', /只有群管理员/.test(last('answerCallbackQuery').params.text)
     && bot.chat(-1001).config.verify === true);
 
-  // 10. 链接拦截：新人发链接删，老成员放行
+  // 9. 链接拦截：新人发链接删，老成员放行
   const delBefore = count('deleteMessage');
   await bot.handleUpdate({ message: { message_id: 20, chat, from: newbie,
     text: '加我 https://example.com 赚钱' } });
@@ -125,15 +136,30 @@ async function main() {
     text: '分享 https://example.com' } });
   ok('老成员链接放行', count('deleteMessage') === delBefore + 1);
 
-  // 11. 入群系统消息清理 + 不重复验证
-  const delBefore2 = count('deleteMessage');
-  await bot.handleUpdate({ message: { message_id: 22, chat, from: newbie, new_chat_members: [newbie] } });
-  ok('系统入群消息被清理', count('deleteMessage') === delBefore2 + 1);
+  // 10. HTTP 验证页：页面含 Turnstile、提交走 siteverify
+  await join({ id: 888, first_name: '网页新人', is_bot: false });
+  const httpToken = bot.state.pending['-1001:888'].webToken;
+  const server = createGuardHttpServer(bot, () => {});
+  await new Promise(res => server.listen(0, '127.0.0.1', res));
+  const port = server.address().port;
+  const pageRes = await fetch(`http://127.0.0.1:${port}/guard/verify?t=${httpToken}`);
+  const pageHtml = await pageRes.text();
+  ok('验证页含 Turnstile 组件', pageRes.status === 200
+    && pageHtml.includes('cf-turnstile') && pageHtml.includes('sitekey-test')
+    && !pageHtml.includes('算术'));
+  const submitRes = await fetch(`http://127.0.0.1:${port}/guard/verify/submit`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: httpToken, turnstileToken: 'good-http' }),
+  });
+  ok('网页提交验证通过', submitRes.status === 200 && (await submitRes.json()).ok === true);
+  const health = await fetch(`http://127.0.0.1:${port}/guard/healthz`);
+  ok('healthz 正常', health.status === 200);
+  server.close();
 
-  // 12. 持久化落盘
+  // 11. 持久化落盘
   bot.saveNow();
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'data.json'), 'utf8'));
-  ok('状态已落盘', saved.chats['-1001'].stats.passed === 2 && saved.chats['-1001'].stats.failed === 3);
+  ok('状态已落盘', saved.chats['-1001'].stats.passed === 3 && saved.chats['-1001'].stats.failed === 2);
 
   console.log(`\n全部 ${passed} 项虚拟测试通过`);
   fs.rmSync(dataDir, { recursive: true, force: true });

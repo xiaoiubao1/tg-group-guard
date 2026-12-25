@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { GuardBot } = require('./bot');
+const { createGuardHttpServer } = require('./http-server');
 
 const ROOT = path.join(__dirname, '..');
 // 读 .env（KEY=VALUE，每行一条），已有的环境变量优先
@@ -37,16 +38,44 @@ async function api(method, params = {}) {
 }
 
 async function main() {
-  if (!TOKEN) {
-    log('[fatal] 没有 BOT_TOKEN：在 .env 里填 BOT_TOKEN=<BotFather 给的 token> 再启动');
-    process.exit(2);
-  }
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const bot = new GuardBot({ api, dataDir: DATA_DIR, ownerId: process.env.OWNER_ID || null, log });
+  if (!TOKEN) {
+    // 没 token 也先把验证页 HTTP 服务跑起来（方便先通 Tunnel 路由），
+    // 每 10 秒看一眼 .env，token 填好后自退，看门狗会用新配置拉起。
+    const { GuardBot: GB } = require('./bot');
+    const bot = new GB({
+      api, dataDir: DATA_DIR, log,
+      publicBaseUrl: process.env.PUBLIC_BASE_URL || '',
+      turnstileSitekey: process.env.TURNSTILE_SITEKEY || '',
+      turnstileSecret: process.env.TURNSTILE_SECRET || '',
+    });
+    bot.load();
+    const httpPort = Number(process.env.HTTP_PORT || 8788);
+    createGuardHttpServer(bot, log).listen(httpPort, '127.0.0.1', () => {
+      log(`[wait] 没有 BOT_TOKEN，验证页服务已启动 127.0.0.1:${httpPort}，等 .env 填好 token`);
+    });
+    setInterval(() => {
+      try {
+        const env = fs.readFileSync(path.join(ROOT, '.env'), 'utf8');
+        if (/^BOT_TOKEN=.+/m.test(env)) { log('[wait] 检测到 BOT_TOKEN，重启加载'); process.exit(0); }
+      } catch { /* .env 还不存在 */ }
+    }, 10000);
+    return;
+  }
+  const bot = new GuardBot({
+    api, dataDir: DATA_DIR, ownerId: process.env.OWNER_ID || null, log,
+    publicBaseUrl: process.env.PUBLIC_BASE_URL || '',
+    turnstileSitekey: process.env.TURNSTILE_SITEKEY || '',
+    turnstileSecret: process.env.TURNSTILE_SECRET || '',
+  });
   bot.load();
   bot.me = await api('getMe');
   log(`[start] @${bot.me.username} (${bot.me.id}) 数据目录 ${DATA_DIR}`);
   await bot.recoverPending();
+  const httpPort = Number(process.env.HTTP_PORT || 8788);
+  createGuardHttpServer(bot, log).listen(httpPort, '127.0.0.1', () => {
+    log(`[http] 验证页服务 127.0.0.1:${httpPort}，网站验证${bot.webConfigured() ? '已配置' : '未配置（入群验证将跳过）'}`);
+  });
   await api('setMyCommands', {
     commands: [
       { command: 'guard', description: '入群管理设置面板（管理员）' },
